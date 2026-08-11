@@ -34,6 +34,10 @@ lazy_static! {
         register_v25_information_schema_triggers_support(&mut registry);
         register_v26_enhanced_pg_attribute_support(&mut registry);
         register_v27_fix_pg_proc_types(&mut registry);
+        register_v28_pg_catalog_listing_views(&mut registry);
+        register_v29_catalog_bare_name_views(&mut registry);
+        register_v30_remaining_catalog_views(&mut registry);
+        register_v37_pg_type_typnotnull(&mut registry);
 
         registry
     };
@@ -2858,5 +2862,2042 @@ fn register_v27_fix_pg_proc_types(registry: &mut BTreeMap<u32, Migration>) {
             "#,
         ])),
         dependencies: vec![26],
+    });
+}
+
+/// Version 28: PostgreSQL convenience listing views for GUI schema browsing.
+///
+/// GUI clients (dbx, DBeaver, pgAdmin) enumerate the schema tree through the
+/// pg_tables / pg_views / pg_matviews / pg_indexes convenience views rather
+/// than through information_schema. When they are missing the client gets
+/// "no such table: pg_tables", the transaction aborts, and every subsequent
+/// metadata query fails with "current transaction is aborted".
+///
+/// These views read sqlite_master directly instead of pg_class: pg_class
+/// SELECTs are intercepted by a Rust catalog handler whose result set differs
+/// from the underlying SQLite view (the handler emits no relkind='v' rows), so
+/// building on sqlite_master keeps the behaviour deterministic.
+///
+/// Objects are bucketed into schemas the way PostgreSQL does it: internal
+/// catalog objects land in pg_catalog / information_schema, user tables in
+/// public. This keeps the GUI's public schema tree clean.
+fn register_v28_pg_catalog_listing_views(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(28, Migration {
+        version: 28,
+        name: "pg_catalog_listing_views",
+        description: "Create pg_tables, pg_views, pg_matviews and pg_indexes convenience views for GUI client schema browsing",
+        up: MigrationAction::SqlBatch(&[
+            // ---- pg_tables ----
+            r#"DROP VIEW IF EXISTS pg_tables;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_tables AS
+            SELECT
+                CAST(CASE
+                    WHEN substr(m.name, 1, 3) = 'pg_' THEN 'pg_catalog'
+                    WHEN substr(m.name, 1, 19) = 'information_schema_' THEN 'information_schema'
+                    ELSE 'public'
+                END AS TEXT) as schemaname,
+                CAST(m.name AS TEXT) as tablename,
+                CAST('postgres' AS TEXT) as tableowner,
+                CAST(NULL AS TEXT) as tablespace,
+                CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM sqlite_master i
+                    WHERE i.type = 'index' AND i.tbl_name = m.name
+                ) THEN 't' ELSE 'f' END AS TEXT) as hasindexes,
+                CAST('f' AS TEXT) as hasrules,
+                CAST(CASE WHEN EXISTS (
+                    SELECT 1 FROM sqlite_master g
+                    WHERE g.type = 'trigger' AND g.tbl_name = m.name
+                ) THEN 't' ELSE 'f' END AS TEXT) as hastriggers,
+                CAST('f' AS TEXT) as rowsecurity
+            FROM sqlite_master m
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            // ---- pg_views ----
+            r#"DROP VIEW IF EXISTS pg_views;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_views AS
+            SELECT
+                CAST(CASE
+                    WHEN substr(m.name, 1, 3) = 'pg_' THEN 'pg_catalog'
+                    WHEN substr(m.name, 1, 19) = 'information_schema_' THEN 'information_schema'
+                    ELSE 'public'
+                END AS TEXT) as schemaname,
+                CAST(m.name AS TEXT) as viewname,
+                CAST('postgres' AS TEXT) as viewowner,
+                CAST(COALESCE(m.sql, '') AS TEXT) as definition
+            FROM sqlite_master m
+            WHERE m.type = 'view'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            // ---- pg_matviews (SQLite has no materialized views: always empty) ----
+            r#"DROP VIEW IF EXISTS pg_matviews;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_matviews AS
+            SELECT
+                CAST('public' AS TEXT) as schemaname,
+                CAST(m.name AS TEXT) as matviewname,
+                CAST('postgres' AS TEXT) as matviewowner,
+                CAST(NULL AS TEXT) as tablespace,
+                CAST('f' AS TEXT) as hasindexes,
+                CAST('t' AS TEXT) as ispopulated,
+                CAST('' AS TEXT) as definition
+            FROM sqlite_master m
+            WHERE 1 = 0;
+            "#,
+
+            // ---- pg_indexes ----
+            r#"DROP VIEW IF EXISTS pg_indexes;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_indexes AS
+            SELECT
+                CAST(CASE
+                    WHEN substr(m.tbl_name, 1, 3) = 'pg_' THEN 'pg_catalog'
+                    WHEN substr(m.tbl_name, 1, 19) = 'information_schema_' THEN 'information_schema'
+                    ELSE 'public'
+                END AS TEXT) as schemaname,
+                CAST(m.tbl_name AS TEXT) as tablename,
+                CAST(m.name AS TEXT) as indexname,
+                CAST(NULL AS TEXT) as tablespace,
+                CAST(COALESCE(m.sql, 'CREATE INDEX ' || m.name || ' ON ' || m.tbl_name) AS TEXT) as indexdef
+            FROM sqlite_master m
+            WHERE m.type = 'index'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.tbl_name NOT LIKE 'sqlite_%'
+              AND m.tbl_name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            // Update schema version
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '28', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_tables;"#,
+            r#"DROP VIEW IF EXISTS pg_views;"#,
+            r#"DROP VIEW IF EXISTS pg_matviews;"#,
+            r#"DROP VIEW IF EXISTS pg_indexes;"#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '27', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![27],
+    });
+}
+
+/// Version 29: back handler-only catalog objects with real SQLite views.
+///
+/// Queries that mention "pg_catalog" bypass the fast path and reach the Rust
+/// catalog interceptor; bare-name queries go straight to SQLite. Objects served
+/// only by a handler therefore raise "no such table" for the bare-name form,
+/// aborting the client transaction. This migration gives every such object a
+/// backing view so both spellings work.
+///
+/// Views also behave better than handlers for GUI use: the handler path ignores
+/// LIMIT and cannot evaluate aggregates, while a view supports the full SQL
+/// surface.
+fn register_v29_catalog_bare_name_views(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(29, Migration {
+        version: 29,
+        name: "catalog_bare_name_views",
+        description: "Back pg_settings, pg_trigger, pg_sequences and other handler-only catalog objects with SQLite views so bare-name queries stop failing",
+        up: MigrationAction::SqlBatch(&[
+            // ---- pg_sequences: PostgreSQL 11-column convenience view shape ----
+            r#"DROP VIEW IF EXISTS pg_sequences;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_sequences AS
+            SELECT
+                CAST('public' AS TEXT) as schemaname,
+                CAST(s.name || '_id_seq' AS TEXT) as sequencename,
+                CAST('postgres' AS TEXT) as sequenceowner,
+                CAST('bigint' AS TEXT) as data_type,
+                1 as start_value,
+                1 as min_value,
+                9223372036854775807 as max_value,
+                1 as increment_by,
+                CAST('f' AS TEXT) as cycle,
+                1 as cache_size,
+                s.seq as last_value
+            FROM sqlite_sequence s
+            WHERE s.name NOT LIKE 'sqlite_%'
+              AND s.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            // ---- pg_sequence: 8-column catalog table shape (matches handler) ----
+            r#"DROP VIEW IF EXISTS pg_sequence;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_sequence AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(s.name, 1, 1)) * 1000000) +
+                        (unicode(substr(s.name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(s.name || '  ', 3, 1)) * 100) +
+                        (length(s.name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as seqrelid,
+                20 as seqtypid,
+                1 as seqstart,
+                1 as seqincrement,
+                9223372036854775807 as seqmax,
+                1 as seqmin,
+                1 as seqcache,
+                CAST('f' AS TEXT) as seqcycle
+            FROM sqlite_sequence s
+            WHERE s.name NOT LIKE 'sqlite_%'
+              AND s.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            // ---- pg_trigger: derived from sqlite_master triggers ----
+            r#"DROP VIEW IF EXISTS pg_trigger;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_trigger AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(m.name, 1, 1)) * 1000000) +
+                        (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                        (length(m.name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as oid,
+                CAST(
+                    (
+                        (unicode(substr(m.tbl_name, 1, 1)) * 1000000) +
+                        (unicode(substr(m.tbl_name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(m.tbl_name || '  ', 3, 1)) * 100) +
+                        (length(m.tbl_name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as tgrelid,
+                0 as tgparentid,
+                CAST(m.name AS TEXT) as tgname,
+                0 as tgfoid,
+                0 as tgtype,
+                CAST('O' AS TEXT) as tgenabled,
+                CAST('f' AS TEXT) as tgisinternal,
+                0 as tgconstrrelid,
+                0 as tgconstrindid,
+                0 as tgconstraint,
+                CAST('f' AS TEXT) as tgdeferrable,
+                CAST('f' AS TEXT) as tginitdeferred,
+                0 as tgnargs,
+                CAST('' AS TEXT) as tgattr,
+                CAST('' AS TEXT) as tgargs,
+                CAST(NULL AS TEXT) as tgqual,
+                CAST(NULL AS TEXT) as tgoldtable,
+                CAST(NULL AS TEXT) as tgnewtable
+            FROM sqlite_master m
+            WHERE m.type = 'trigger'
+              AND m.name NOT LIKE 'sqlite_%';
+            "#,
+
+            // ---- pg_settings: 17-column shape with the parameters clients read ----
+            r#"DROP VIEW IF EXISTS pg_settings;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_settings AS
+            SELECT
+                CAST(name AS TEXT) as name,
+                CAST(setting AS TEXT) as setting,
+                CAST('' AS TEXT) as unit,
+                CAST(category AS TEXT) as category,
+                CAST(short_desc AS TEXT) as short_desc,
+                CAST('' AS TEXT) as extra_desc,
+                CAST(context AS TEXT) as context,
+                CAST(vartype AS TEXT) as vartype,
+                CAST('default' AS TEXT) as source,
+                CAST('' AS TEXT) as min_val,
+                CAST('' AS TEXT) as max_val,
+                CAST('' AS TEXT) as enumvals,
+                CAST(setting AS TEXT) as boot_val,
+                CAST(setting AS TEXT) as reset_val,
+                CAST('' AS TEXT) as sourcefile,
+                CAST('' AS TEXT) as sourceline,
+                CAST('f' AS TEXT) as pending_restart
+            FROM (
+                SELECT 'server_version' as name, '16.0' as setting, 'Preset Options' as category,
+                       'PostgreSQL version string' as short_desc, 'internal' as context, 'string' as vartype
+                UNION ALL SELECT 'server_version_num', '160000', 'Preset Options', 'PostgreSQL version as integer', 'internal', 'integer'
+                UNION ALL SELECT 'server_encoding', 'UTF8', 'Client Connection Defaults', 'Server character set encoding', 'internal', 'string'
+                UNION ALL SELECT 'client_encoding', 'UTF8', 'Client Connection Defaults', 'Client character set encoding', 'user', 'string'
+                UNION ALL SELECT 'DateStyle', 'ISO, MDY', 'Client Connection Defaults', 'Date/time output format', 'user', 'string'
+                UNION ALL SELECT 'TimeZone', 'UTC', 'Client Connection Defaults', 'Time zone for displaying timestamps', 'user', 'string'
+                UNION ALL SELECT 'IntervalStyle', 'postgres', 'Client Connection Defaults', 'Interval output format', 'user', 'enum'
+                UNION ALL SELECT 'integer_datetimes', 'on', 'Preset Options', 'Datetimes are integer based', 'internal', 'bool'
+                UNION ALL SELECT 'standard_conforming_strings', 'on', 'Version and Platform Compatibility', 'Backslashes are literal in strings', 'user', 'bool'
+                UNION ALL SELECT 'is_superuser', 'on', 'Preset Options', 'Current role is a superuser', 'internal', 'bool'
+                UNION ALL SELECT 'session_authorization', 'postgres', 'Client Connection Defaults', 'Session user name', 'superuser', 'string'
+                UNION ALL SELECT 'application_name', 'pgsqlite', 'Reporting and Logging', 'Application name', 'user', 'string'
+                UNION ALL SELECT 'search_path', 'public', 'Client Connection Defaults', 'Schema search order', 'user', 'string'
+                UNION ALL SELECT 'default_transaction_isolation', 'read committed', 'Client Connection Defaults', 'Default transaction isolation level', 'user', 'enum'
+                UNION ALL SELECT 'transaction_isolation', 'read committed', 'Client Connection Defaults', 'Current transaction isolation level', 'user', 'enum'
+                UNION ALL SELECT 'transaction_read_only', 'off', 'Client Connection Defaults', 'Current transaction is read-only', 'user', 'bool'
+                UNION ALL SELECT 'max_connections', '100', 'Connections and Authentication', 'Maximum concurrent connections', 'postmaster', 'integer'
+                UNION ALL SELECT 'max_identifier_length', '63', 'Preset Options', 'Maximum identifier length', 'internal', 'integer'
+                UNION ALL SELECT 'max_index_keys', '32', 'Preset Options', 'Maximum number of index keys', 'internal', 'integer'
+                UNION ALL SELECT 'block_size', '8192', 'Preset Options', 'Storage block size', 'internal', 'integer'
+                UNION ALL SELECT 'extra_float_digits', '3', 'Client Connection Defaults', 'Float output precision', 'user', 'integer'
+                UNION ALL SELECT 'bytea_output', 'hex', 'Client Connection Defaults', 'Output format for bytea', 'user', 'enum'
+                UNION ALL SELECT 'lc_collate', 'C', 'Preset Options', 'Collation order locale', 'internal', 'string'
+                UNION ALL SELECT 'lc_ctype', 'C', 'Preset Options', 'Character classification locale', 'internal', 'string'
+            );
+            "#,
+
+            // ---- pg_extension: report plpgsql the way a stock PostgreSQL does ----
+            r#"DROP VIEW IF EXISTS pg_extension;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_extension AS
+            SELECT
+                CAST('13545' AS TEXT) as oid,
+                CAST('plpgsql' AS TEXT) as extname,
+                10 as extowner,
+                11 as extnamespace,
+                CAST('f' AS TEXT) as extrelocatable,
+                CAST('1.0' AS TEXT) as extversion,
+                CAST(NULL AS TEXT) as extconfig,
+                CAST(NULL AS TEXT) as extcondition;
+            "#,
+
+            // ---- Objects SQLite has no equivalent for: correct shape, no rows ----
+            r#"DROP VIEW IF EXISTS pg_inherits;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_inherits AS
+            SELECT
+                0 as inhrelid,
+                0 as inhparent,
+                0 as inhseqno,
+                CAST('f' AS TEXT) as inhdetachpending
+            WHERE 1 = 0;
+            "#,
+
+            r#"DROP VIEW IF EXISTS pg_rules;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_rules AS
+            SELECT
+                CAST('' AS TEXT) as schemaname,
+                CAST('' AS TEXT) as tablename,
+                CAST('' AS TEXT) as rulename,
+                CAST('' AS TEXT) as definition
+            WHERE 1 = 0;
+            "#,
+
+            r#"DROP VIEW IF EXISTS pg_policy;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_policy AS
+            SELECT
+                0 as oid,
+                CAST('' AS TEXT) as polname,
+                0 as polrelid,
+                CAST('' AS TEXT) as polcmd,
+                CAST('t' AS TEXT) as polpermissive,
+                CAST(NULL AS TEXT) as polroles,
+                CAST(NULL AS TEXT) as polqual,
+                CAST(NULL AS TEXT) as polwithcheck
+            WHERE 1 = 0;
+            "#,
+
+            r#"DROP VIEW IF EXISTS pg_shdescription;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_shdescription AS
+            SELECT
+                0 as objoid,
+                0 as classoid,
+                CAST('' AS TEXT) as description
+            WHERE 1 = 0;
+            "#,
+
+            r#"DROP VIEW IF EXISTS pg_publication;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_publication AS
+            SELECT
+                0 as oid,
+                CAST('' AS TEXT) as pubname,
+                10 as pubowner,
+                CAST('f' AS TEXT) as puballtables,
+                CAST('f' AS TEXT) as pubinsert,
+                CAST('f' AS TEXT) as pubupdate,
+                CAST('f' AS TEXT) as pubdelete,
+                CAST('f' AS TEXT) as pubtruncate,
+                CAST('f' AS TEXT) as pubviaroot
+            WHERE 1 = 0;
+            "#,
+
+            r#"DROP VIEW IF EXISTS pg_partitioned_table;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_partitioned_table AS
+            SELECT
+                0 as partrelid,
+                CAST('' AS TEXT) as partstrat,
+                0 as partnatts,
+                0 as partdefid,
+                CAST('' AS TEXT) as partattrs,
+                CAST('' AS TEXT) as partclass,
+                CAST('' AS TEXT) as partcollation,
+                CAST(NULL AS TEXT) as partexprs
+            WHERE 1 = 0;
+            "#,
+
+            // ---- pg_language: the four languages a stock PostgreSQL ships ----
+            r#"DROP VIEW IF EXISTS pg_language;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_language AS
+            SELECT
+                CAST(oid AS TEXT) as oid,
+                CAST(lanname AS TEXT) as lanname,
+                10 as lanowner,
+                CAST(lanispl AS TEXT) as lanispl,
+                CAST(lanpltrusted AS TEXT) as lanpltrusted,
+                0 as lanplcallfoid,
+                0 as laninline,
+                0 as lanvalidator,
+                CAST(NULL AS TEXT) as lanacl
+            FROM (
+                SELECT 12 as oid, 'internal' as lanname, 'f' as lanispl, 'f' as lanpltrusted
+                UNION ALL SELECT 13, 'c', 'f', 'f'
+                UNION ALL SELECT 14, 'sql', 'f', 't'
+                UNION ALL SELECT 13545, 'plpgsql', 't', 't'
+            );
+            "#,
+
+            // Update schema version
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '29', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_sequences;"#,
+            r#"DROP VIEW IF EXISTS pg_sequence;"#,
+            r#"DROP VIEW IF EXISTS pg_trigger;"#,
+            r#"DROP VIEW IF EXISTS pg_settings;"#,
+            r#"DROP VIEW IF EXISTS pg_extension;"#,
+            r#"DROP VIEW IF EXISTS pg_inherits;"#,
+            r#"DROP VIEW IF EXISTS pg_rules;"#,
+            r#"DROP VIEW IF EXISTS pg_policy;"#,
+            r#"DROP VIEW IF EXISTS pg_shdescription;"#,
+            r#"DROP VIEW IF EXISTS pg_publication;"#,
+            r#"DROP VIEW IF EXISTS pg_partitioned_table;"#,
+            r#"DROP VIEW IF EXISTS pg_language;"#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '28', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![28],
+    });
+}
+
+/// Version 30: add the last two catalog relations that were missing on both
+/// code paths (no Rust handler and no SQLite view): pg_operator and
+/// pg_conversion.
+///
+/// Both are created with the exact PostgreSQL column list but zero rows. The
+/// bug being fixed is "no such table", which aborts the client transaction and
+/// cascades into "current transaction is aborted" on every following metadata
+/// query. An empty relation with the right shape resolves that safely: clients
+/// iterate zero rows instead of erroring.
+///
+/// Rows are intentionally not synthesised. Populating pg_operator would require
+/// hard-coding built-in operator OIDs, and a GUI that cross-references those
+/// OIDs (oprleft / oprright / oprresult -> pg_type) would render inconsistent
+/// metadata if any were wrong - a worse outcome than an empty list.
+fn register_v30_remaining_catalog_views(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(30, Migration {
+        version: 30,
+        name: "remaining_catalog_views",
+        description: "Add pg_operator and pg_conversion as correctly shaped empty views so bare-name and pg_catalog-prefixed queries stop raising no such table",
+        up: MigrationAction::SqlBatch(&[
+            // ---- pg_operator (15 columns, PostgreSQL 16) ----
+            r#"DROP VIEW IF EXISTS pg_operator;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_operator AS
+            SELECT
+                0 as oid,
+                CAST('' AS TEXT) as oprname,
+                11 as oprnamespace,
+                10 as oprowner,
+                CAST('b' AS TEXT) as oprkind,
+                CAST('f' AS TEXT) as oprcanmerge,
+                CAST('f' AS TEXT) as oprcanhash,
+                0 as oprleft,
+                0 as oprright,
+                0 as oprresult,
+                0 as oprcom,
+                0 as oprnegate,
+                CAST('' AS TEXT) as oprcode,
+                CAST('' AS TEXT) as oprrest,
+                CAST('' AS TEXT) as oprjoin
+            WHERE 1 = 0;
+            "#,
+
+            // ---- pg_conversion (8 columns, PostgreSQL 16) ----
+            r#"DROP VIEW IF EXISTS pg_conversion;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_conversion AS
+            SELECT
+                0 as oid,
+                CAST('' AS TEXT) as conname,
+                11 as connamespace,
+                10 as conowner,
+                0 as conforencoding,
+                0 as contoencoding,
+                0 as conproc,
+                CAST('f' AS TEXT) as condefault
+            WHERE 1 = 0;
+            "#,
+
+            // Update schema version
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '30', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_operator;"#,
+            r#"DROP VIEW IF EXISTS pg_conversion;"#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '29', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![29],
+    });
+
+    registry.insert(31, Migration {
+        version: 31,
+        name: "pg_attribute_add_atttypmod",
+        description: "Add atttypmod column to pg_attribute view so GUI column queries (format_type(a.atttypid, a.atttypmod)) resolve against the view",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_attribute;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_attribute AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(m.name, 1, 1)) * 1000000) +
+                        (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                        (length(m.name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as attrelid,
+                p.cid + 1 as attnum,
+                p.name as attname,
+                CASE
+                    WHEN p.type LIKE '%INT%' THEN 23
+                    WHEN p.type = 'TEXT' THEN 25
+                    WHEN p.type = 'REAL' THEN 700
+                    WHEN p.type = 'BLOB' THEN 17
+                    WHEN p.type LIKE '%CHAR%' THEN 1043
+                    WHEN p.type = 'BOOLEAN' THEN 16
+                    WHEN p.type = 'DATE' THEN 1082
+                    WHEN p.type LIKE 'TIME%' THEN 1083
+                    WHEN p.type LIKE 'TIMESTAMP%' THEN 1114
+                    ELSE 25
+                END as atttypid,
+                -1 as atttypmod,
+                -1 as attstattarget,
+                0 as attlen,
+                0 as attndims,
+                -1 as attcacheoff,
+                CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pg_attrdef def
+                        WHERE def.adrelid = CAST(
+                            (
+                                (unicode(substr(m.name, 1, 1)) * 1000000) +
+                                (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                                (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                                (length(m.name) * 7)
+                            ) % 1000000 + 16384
+                        AS TEXT)
+                        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                    ) THEN 't'
+                    ELSE 'f'
+                END as atthasdef,
+                'f' as atthasmissing,
+                CASE
+                    WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd'
+                    ELSE ''
+                END as attidentity,
+                '' as attgenerated,
+                'f' as attisdropped,
+                't' as attislocal,
+                0 as attinhcount,
+                0 as attcollation,
+                '' as attacl,
+                '' as attoptions,
+                '' as attfdwoptions,
+                '' as attmissingval
+            FROM pragma_table_info(m.name) p
+            JOIN sqlite_master m ON m.type = 'table'
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '31', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_attribute;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_attribute AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(m.name, 1, 1)) * 1000000) +
+                        (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                        (length(m.name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as attrelid,
+                p.cid + 1 as attnum,
+                p.name as attname,
+                CASE
+                    WHEN p.type LIKE '%INT%' THEN 23
+                    WHEN p.type = 'TEXT' THEN 25
+                    WHEN p.type = 'REAL' THEN 700
+                    WHEN p.type = 'BLOB' THEN 17
+                    WHEN p.type LIKE '%CHAR%' THEN 1043
+                    WHEN p.type = 'BOOLEAN' THEN 16
+                    WHEN p.type = 'DATE' THEN 1082
+                    WHEN p.type LIKE 'TIME%' THEN 1083
+                    WHEN p.type LIKE 'TIMESTAMP%' THEN 1114
+                    ELSE 25
+                END as atttypid,
+                -1 as attstattarget,
+                0 as attlen,
+                0 as attndims,
+                -1 as attcacheoff,
+                CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pg_attrdef def
+                        WHERE def.adrelid = CAST(
+                            (
+                                (unicode(substr(m.name, 1, 1)) * 1000000) +
+                                (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                                (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                                (length(m.name) * 7)
+                            ) % 1000000 + 16384
+                        AS TEXT)
+                        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                    ) THEN 't'
+                    ELSE 'f'
+                END as atthasdef,
+                'f' as atthasmissing,
+                CASE
+                    WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd'
+                    ELSE ''
+                END as attidentity,
+                '' as attgenerated,
+                'f' as attisdropped,
+                't' as attislocal,
+                0 as attinhcount,
+                0 as attcollation,
+                '' as attacl,
+                '' as attoptions,
+                '' as attfdwoptions,
+                '' as attmissingval
+            FROM pragma_table_info(m.name) p
+            JOIN sqlite_master m ON m.type = 'table'
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '30', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![30],
+    });
+    registry.insert(32, Migration {
+        version: 32,
+        name: "pg_attribute_fix_type_oid_ladder",
+        description: "Fix order-sensitive CASE in pg_attribute: TIMESTAMP was matched by the earlier TIME% arm (reported as time), SMALLINT by %INT% (reported as integer). Adds bigint/smallint/numeric/float/uuid/json OIDs and a real atttypmod for CHAR(n).",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_attribute;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_attribute AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(m.name, 1, 1)) * 1000000) +
+                        (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                        (length(m.name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as attrelid,
+                p.cid + 1 as attnum,
+                p.name as attname,
+                CASE
+                    WHEN UPPER(p.type) LIKE 'TIMESTAMPTZ%' THEN 1184
+                    WHEN UPPER(p.type) LIKE 'TIMESTAMP%' THEN 1114
+                    WHEN UPPER(p.type) LIKE 'DATETIME%' THEN 1114
+                    WHEN UPPER(p.type) LIKE 'DATE%' THEN 1082
+                    WHEN UPPER(p.type) LIKE 'TIMETZ%' THEN 1266
+                    WHEN UPPER(p.type) LIKE 'TIME%' THEN 1083
+                    WHEN UPPER(p.type) LIKE 'BOOL%' THEN 16
+                    WHEN UPPER(p.type) LIKE 'BIGINT%' THEN 20
+                    WHEN UPPER(p.type) LIKE 'INT8%' THEN 20
+                    WHEN UPPER(p.type) LIKE 'SMALLINT%' THEN 21
+                    WHEN UPPER(p.type) LIKE 'INT2%' THEN 21
+                    WHEN UPPER(p.type) LIKE 'TINYINT%' THEN 21
+                    WHEN UPPER(p.type) LIKE '%INT%' THEN 23
+                    WHEN UPPER(p.type) LIKE 'VARCHAR%' THEN 1043
+                    WHEN UPPER(p.type) LIKE '%VARCHAR%' THEN 1043
+                    WHEN UPPER(p.type) LIKE '%CHAR%' THEN 1042
+                    WHEN UPPER(p.type) LIKE 'TEXT%' THEN 25
+                    WHEN UPPER(p.type) LIKE 'CLOB%' THEN 25
+                    WHEN UPPER(p.type) LIKE 'NUMERIC%' THEN 1700
+                    WHEN UPPER(p.type) LIKE 'DECIMAL%' THEN 1700
+                    WHEN UPPER(p.type) LIKE 'REAL%' THEN 700
+                    WHEN UPPER(p.type) LIKE 'FLOAT%' THEN 701
+                    WHEN UPPER(p.type) LIKE 'DOUBLE%' THEN 701
+                    WHEN UPPER(p.type) LIKE 'BLOB%' THEN 17
+                    WHEN UPPER(p.type) LIKE 'BYTEA%' THEN 17
+                    WHEN UPPER(p.type) LIKE 'UUID%' THEN 2950
+                    WHEN UPPER(p.type) LIKE 'JSONB%' THEN 3802
+                    WHEN UPPER(p.type) LIKE 'JSON%' THEN 114
+                    ELSE 25
+                END as atttypid,
+                CASE
+                    WHEN UPPER(p.type) LIKE '%CHAR(%'
+                         AND instr(p.type, ')') > instr(p.type, '(') + 1
+                         AND CAST(substr(p.type,
+                                         instr(p.type, '(') + 1,
+                                         instr(p.type, ')') - instr(p.type, '(') - 1)
+                                  AS INTEGER) > 0
+                    THEN CAST(substr(p.type,
+                                     instr(p.type, '(') + 1,
+                                     instr(p.type, ')') - instr(p.type, '(') - 1)
+                              AS INTEGER) + 4
+                    ELSE -1
+                END as atttypmod,
+                -1 as attstattarget,
+                0 as attlen,
+                0 as attndims,
+                -1 as attcacheoff,
+                CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pg_attrdef def
+                        WHERE def.adrelid = CAST(
+                            (
+                                (unicode(substr(m.name, 1, 1)) * 1000000) +
+                                (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                                (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                                (length(m.name) * 7)
+                            ) % 1000000 + 16384
+                        AS TEXT)
+                        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                    ) THEN 't'
+                    ELSE 'f'
+                END as atthasdef,
+                'f' as atthasmissing,
+                CASE
+                    WHEN UPPER(p.type) LIKE '%INT%' AND p.pk = 1 THEN 'd'
+                    ELSE ''
+                END as attidentity,
+                '' as attgenerated,
+                'f' as attisdropped,
+                't' as attislocal,
+                0 as attinhcount,
+                0 as attcollation,
+                '' as attacl,
+                '' as attoptions,
+                '' as attfdwoptions,
+                '' as attmissingval
+            FROM pragma_table_info(m.name) p
+            JOIN sqlite_master m ON m.type = 'table'
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '32', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_attribute;"#,
+
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_attribute AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(m.name, 1, 1)) * 1000000) +
+                        (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                        (length(m.name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as attrelid,
+                p.cid + 1 as attnum,
+                p.name as attname,
+                CASE
+                    WHEN p.type LIKE '%INT%' THEN 23
+                    WHEN p.type = 'TEXT' THEN 25
+                    WHEN p.type = 'REAL' THEN 700
+                    WHEN p.type = 'BLOB' THEN 17
+                    WHEN p.type LIKE '%CHAR%' THEN 1043
+                    WHEN p.type = 'BOOLEAN' THEN 16
+                    WHEN p.type = 'DATE' THEN 1082
+                    WHEN p.type LIKE 'TIME%' THEN 1083
+                    WHEN p.type LIKE 'TIMESTAMP%' THEN 1114
+                    ELSE 25
+                END as atttypid,
+                -1 as atttypmod,
+                -1 as attstattarget,
+                0 as attlen,
+                0 as attndims,
+                -1 as attcacheoff,
+                CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pg_attrdef def
+                        WHERE def.adrelid = CAST(
+                            (
+                                (unicode(substr(m.name, 1, 1)) * 1000000) +
+                                (unicode(substr(m.name || ' ', 2, 1)) * 10000) +
+                                (unicode(substr(m.name || '  ', 3, 1)) * 100) +
+                                (length(m.name) * 7)
+                            ) % 1000000 + 16384
+                        AS TEXT)
+                        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                    ) THEN 't'
+                    ELSE 'f'
+                END as atthasdef,
+                'f' as atthasmissing,
+                CASE
+                    WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd'
+                    ELSE ''
+                END as attidentity,
+                '' as attgenerated,
+                'f' as attisdropped,
+                't' as attislocal,
+                0 as attinhcount,
+                0 as attcollation,
+                '' as attacl,
+                '' as attoptions,
+                '' as attfdwoptions,
+                '' as attmissingval
+            FROM pragma_table_info(m.name) p
+            JOIN sqlite_master m ON m.type = 'table'
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%';
+            "#,
+
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '31', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![31],
+    });
+    registry.insert(33, Migration {
+        version: 33,
+        name: "catalog_bomb_views_v33",
+        description: "Create real SQLite views for 56 catalog objects that previously raised 'no such table' and aborted the entire transaction (GUI metadata scan chain-failure). Empty views carry the correct PG column shape; pg_authid / pg_shadow / information_schema sequences+roles+catalog_name are derived from the existing real views so they can never contradict pg_roles / pg_user / pg_sequences. Also buckets pg_class.relnamespace by name prefix (pg_* and information_schema_* -> 11/pg_catalog, everything else -> 2200/public) so the 56 new views do not flood the GUI's public schema tree.",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_aggregate;"#,
+            r#"DROP VIEW IF EXISTS pg_amop;"#,
+            r#"DROP VIEW IF EXISTS pg_amproc;"#,
+            r#"DROP VIEW IF EXISTS pg_auth_members;"#,
+            r#"DROP VIEW IF EXISTS pg_available_extensions;"#,
+            r#"DROP VIEW IF EXISTS pg_cast;"#,
+            r#"DROP VIEW IF EXISTS pg_db_role_setting;"#,
+            r#"DROP VIEW IF EXISTS pg_default_acl;"#,
+            r#"DROP VIEW IF EXISTS pg_event_trigger;"#,
+            r#"DROP VIEW IF EXISTS pg_foreign_server;"#,
+            r#"DROP VIEW IF EXISTS pg_foreign_table;"#,
+            r#"DROP VIEW IF EXISTS pg_group;"#,
+            r#"DROP VIEW IF EXISTS pg_init_privs;"#,
+            r#"DROP VIEW IF EXISTS pg_largeobject;"#,
+            r#"DROP VIEW IF EXISTS pg_largeobject_metadata;"#,
+            r#"DROP VIEW IF EXISTS pg_locks;"#,
+            r#"DROP VIEW IF EXISTS pg_opclass;"#,
+            r#"DROP VIEW IF EXISTS pg_opfamily;"#,
+            r#"DROP VIEW IF EXISTS pg_policies;"#,
+            r#"DROP VIEW IF EXISTS pg_prepared_statements;"#,
+            r#"DROP VIEW IF EXISTS pg_prepared_xacts;"#,
+            r#"DROP VIEW IF EXISTS pg_publication_rel;"#,
+            r#"DROP VIEW IF EXISTS pg_publication_tables;"#,
+            r#"DROP VIEW IF EXISTS pg_range;"#,
+            r#"DROP VIEW IF EXISTS pg_replication_origin;"#,
+            r#"DROP VIEW IF EXISTS pg_rewrite;"#,
+            r#"DROP VIEW IF EXISTS pg_seclabel;"#,
+            r#"DROP VIEW IF EXISTS pg_shseclabel;"#,
+            r#"DROP VIEW IF EXISTS pg_stat_user_functions;"#,
+            r#"DROP VIEW IF EXISTS pg_subscription;"#,
+            r#"DROP VIEW IF EXISTS pg_subscription_rel;"#,
+            r#"DROP VIEW IF EXISTS pg_transform;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_config;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_dict;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_parser;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_template;"#,
+            r#"DROP VIEW IF EXISTS pg_user_mapping;"#,
+            r#"DROP VIEW IF EXISTS information_schema_applicable_roles;"#,
+            r#"DROP VIEW IF EXISTS information_schema_collations;"#,
+            r#"DROP VIEW IF EXISTS information_schema_column_privileges;"#,
+            r#"DROP VIEW IF EXISTS information_schema_column_udt_usage;"#,
+            r#"DROP VIEW IF EXISTS information_schema_constraint_column_usage;"#,
+            r#"DROP VIEW IF EXISTS information_schema_domain_constraints;"#,
+            r#"DROP VIEW IF EXISTS information_schema_domains;"#,
+            r#"DROP VIEW IF EXISTS information_schema_element_types;"#,
+            r#"DROP VIEW IF EXISTS information_schema_parameters;"#,
+            r#"DROP VIEW IF EXISTS information_schema_role_table_grants;"#,
+            r#"DROP VIEW IF EXISTS information_schema_table_privileges;"#,
+            r#"DROP VIEW IF EXISTS information_schema_view_column_usage;"#,
+            r#"DROP VIEW IF EXISTS information_schema_view_table_usage;"#,
+            r#"DROP VIEW IF EXISTS pg_authid;"#,
+            r#"DROP VIEW IF EXISTS pg_shadow;"#,
+            r#"DROP VIEW IF EXISTS information_schema_enabled_roles;"#,
+            r#"DROP VIEW IF EXISTS information_schema_information_schema_catalog_name;"#,
+            r#"DROP VIEW IF EXISTS information_schema_character_sets;"#,
+            r#"DROP VIEW IF EXISTS information_schema_sequences;"#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_aggregate AS
+            SELECT NULL AS "aggfnoid",
+                   NULL AS "aggkind",
+                   NULL AS "aggnumdirectargs",
+                   NULL AS "aggtransfn",
+                   NULL AS "aggfinalfn",
+                   NULL AS "aggcombinefn",
+                   NULL AS "aggserialfn",
+                   NULL AS "aggdeserialfn",
+                   NULL AS "aggmtransfn",
+                   NULL AS "aggminvtransfn",
+                   NULL AS "aggmfinalfn",
+                   NULL AS "aggfinalextra",
+                   NULL AS "aggmfinalextra",
+                   NULL AS "aggfinalmodify",
+                   NULL AS "aggmfinalmodify",
+                   NULL AS "aggsortop",
+                   NULL AS "aggtranstype",
+                   NULL AS "aggtransspace",
+                   NULL AS "aggmtranstype",
+                   NULL AS "aggmtransspace",
+                   NULL AS "agginitval",
+                   NULL AS "aggminitval"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_amop AS
+            SELECT NULL AS "oid",
+                   NULL AS "amopfamily",
+                   NULL AS "amoplefttype",
+                   NULL AS "amoprighttype",
+                   NULL AS "amopstrategy",
+                   NULL AS "amoppurpose",
+                   NULL AS "amopopr",
+                   NULL AS "amopmethod",
+                   NULL AS "amopsortfamily"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_amproc AS
+            SELECT NULL AS "oid",
+                   NULL AS "amprocfamily",
+                   NULL AS "amproclefttype",
+                   NULL AS "amprocrighttype",
+                   NULL AS "amprocnum",
+                   NULL AS "amproc"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_auth_members AS
+            SELECT NULL AS "oid",
+                   NULL AS "roleid",
+                   NULL AS "member",
+                   NULL AS "grantor",
+                   NULL AS "admin_option"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_available_extensions AS
+            SELECT NULL AS "name",
+                   NULL AS "default_version",
+                   NULL AS "installed_version",
+                   NULL AS "comment"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_cast AS
+            SELECT NULL AS "oid",
+                   NULL AS "castsource",
+                   NULL AS "casttarget",
+                   NULL AS "castfunc",
+                   NULL AS "castcontext",
+                   NULL AS "castmethod"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_db_role_setting AS
+            SELECT NULL AS "setdatabase",
+                   NULL AS "setrole",
+                   NULL AS "setconfig"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_default_acl AS
+            SELECT NULL AS "oid",
+                   NULL AS "defaclrole",
+                   NULL AS "defaclnamespace",
+                   NULL AS "defaclobjtype",
+                   NULL AS "defaclacl"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_event_trigger AS
+            SELECT NULL AS "oid",
+                   NULL AS "evtname",
+                   NULL AS "evtevent",
+                   NULL AS "evtowner",
+                   NULL AS "evtfoid",
+                   NULL AS "evtenabled",
+                   NULL AS "evttags"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_foreign_server AS
+            SELECT NULL AS "oid",
+                   NULL AS "srvname",
+                   NULL AS "srvowner",
+                   NULL AS "srvfdw",
+                   NULL AS "srvtype",
+                   NULL AS "srvversion",
+                   NULL AS "srvacl",
+                   NULL AS "srvoptions"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_foreign_table AS
+            SELECT NULL AS "ftrelid",
+                   NULL AS "ftserver",
+                   NULL AS "ftoptions"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_group AS
+            SELECT NULL AS "groname",
+                   NULL AS "grosysid",
+                   NULL AS "grolist"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_init_privs AS
+            SELECT NULL AS "objoid",
+                   NULL AS "classoid",
+                   NULL AS "objsubid",
+                   NULL AS "privtype",
+                   NULL AS "initprivs"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_largeobject AS
+            SELECT NULL AS "loid",
+                   NULL AS "pageno",
+                   NULL AS "data"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_largeobject_metadata AS
+            SELECT NULL AS "oid",
+                   NULL AS "lomowner",
+                   NULL AS "lomacl"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_locks AS
+            SELECT NULL AS "locktype",
+                   NULL AS "database",
+                   NULL AS "relation",
+                   NULL AS "page",
+                   NULL AS "tuple",
+                   NULL AS "virtualxid",
+                   NULL AS "transactionid",
+                   NULL AS "classid",
+                   NULL AS "objid",
+                   NULL AS "objsubid",
+                   NULL AS "virtualtransaction",
+                   NULL AS "pid",
+                   NULL AS "mode",
+                   NULL AS "granted",
+                   NULL AS "fastpath",
+                   NULL AS "waitstart"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_opclass AS
+            SELECT NULL AS "oid",
+                   NULL AS "opcmethod",
+                   NULL AS "opcname",
+                   NULL AS "opcnamespace",
+                   NULL AS "opcowner",
+                   NULL AS "opcfamily",
+                   NULL AS "opcintype",
+                   NULL AS "opcdefault",
+                   NULL AS "opckeytype"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_opfamily AS
+            SELECT NULL AS "oid",
+                   NULL AS "opfmethod",
+                   NULL AS "opfname",
+                   NULL AS "opfnamespace",
+                   NULL AS "opfowner"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_policies AS
+            SELECT NULL AS "schemaname",
+                   NULL AS "tablename",
+                   NULL AS "policyname",
+                   NULL AS "permissive",
+                   NULL AS "roles",
+                   NULL AS "cmd",
+                   NULL AS "qual",
+                   NULL AS "with_check"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_prepared_statements AS
+            SELECT NULL AS "name",
+                   NULL AS "statement",
+                   NULL AS "prepare_time",
+                   NULL AS "parameter_types",
+                   NULL AS "result_types",
+                   NULL AS "from_sql",
+                   NULL AS "generic_plans",
+                   NULL AS "custom_plans"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_prepared_xacts AS
+            SELECT NULL AS "transaction",
+                   NULL AS "gid",
+                   NULL AS "prepared",
+                   NULL AS "owner",
+                   NULL AS "database"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_publication_rel AS
+            SELECT NULL AS "oid",
+                   NULL AS "prpubid",
+                   NULL AS "prrelid"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_publication_tables AS
+            SELECT NULL AS "pubname",
+                   NULL AS "schemaname",
+                   NULL AS "tablename"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_range AS
+            SELECT NULL AS "rngtypid",
+                   NULL AS "rngsubtype",
+                   NULL AS "rngmultitypid",
+                   NULL AS "rngcollation",
+                   NULL AS "rngsubopc",
+                   NULL AS "rngcanonical",
+                   NULL AS "rngsubdiff"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_replication_origin AS
+            SELECT NULL AS "roident",
+                   NULL AS "roname"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_rewrite AS
+            SELECT NULL AS "oid",
+                   NULL AS "rulename",
+                   NULL AS "ev_class",
+                   NULL AS "ev_type",
+                   NULL AS "ev_enabled",
+                   NULL AS "is_instead",
+                   NULL AS "ev_qual",
+                   NULL AS "ev_action"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_seclabel AS
+            SELECT NULL AS "objoid",
+                   NULL AS "classoid",
+                   NULL AS "objsubid",
+                   NULL AS "provider",
+                   NULL AS "label"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_shseclabel AS
+            SELECT NULL AS "objoid",
+                   NULL AS "classoid",
+                   NULL AS "provider",
+                   NULL AS "label"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_stat_user_functions AS
+            SELECT NULL AS "funcid",
+                   NULL AS "schemaname",
+                   NULL AS "funcname",
+                   NULL AS "calls",
+                   NULL AS "total_time",
+                   NULL AS "self_time"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_subscription AS
+            SELECT NULL AS "oid",
+                   NULL AS "subdbid",
+                   NULL AS "subskiplsn",
+                   NULL AS "subname",
+                   NULL AS "subowner",
+                   NULL AS "subenabled",
+                   NULL AS "subbinary",
+                   NULL AS "substream",
+                   NULL AS "subtwophasestate",
+                   NULL AS "subdisableonerr",
+                   NULL AS "subconninfo",
+                   NULL AS "subslotname",
+                   NULL AS "subsynccommit",
+                   NULL AS "subpublications"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_subscription_rel AS
+            SELECT NULL AS "srsubid",
+                   NULL AS "srrelid",
+                   NULL AS "srsubstate",
+                   NULL AS "srsublsn"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_transform AS
+            SELECT NULL AS "oid",
+                   NULL AS "trftype",
+                   NULL AS "trflang",
+                   NULL AS "trffromsql",
+                   NULL AS "trftosql"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_ts_config AS
+            SELECT NULL AS "oid",
+                   NULL AS "cfgname",
+                   NULL AS "cfgnamespace",
+                   NULL AS "cfgowner",
+                   NULL AS "cfgparser"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_ts_dict AS
+            SELECT NULL AS "oid",
+                   NULL AS "dictname",
+                   NULL AS "dictnamespace",
+                   NULL AS "dictowner",
+                   NULL AS "dicttemplate",
+                   NULL AS "dictinitoption"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_ts_parser AS
+            SELECT NULL AS "oid",
+                   NULL AS "prsname",
+                   NULL AS "prsnamespace",
+                   NULL AS "prsstart",
+                   NULL AS "prstoken",
+                   NULL AS "prsend",
+                   NULL AS "prsheadline",
+                   NULL AS "prslextype"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_ts_template AS
+            SELECT NULL AS "oid",
+                   NULL AS "tmplname",
+                   NULL AS "tmplnamespace",
+                   NULL AS "tmplinit",
+                   NULL AS "tmpllexize"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_user_mapping AS
+            SELECT NULL AS "oid",
+                   NULL AS "umuser",
+                   NULL AS "umserver",
+                   NULL AS "umoptions"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_applicable_roles AS
+            SELECT NULL AS "grantee",
+                   NULL AS "role_name",
+                   NULL AS "is_grantable"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_collations AS
+            SELECT NULL AS "collation_catalog",
+                   NULL AS "collation_schema",
+                   NULL AS "collation_name",
+                   NULL AS "pad_attribute"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_column_privileges AS
+            SELECT NULL AS "grantor",
+                   NULL AS "grantee",
+                   NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name",
+                   NULL AS "column_name",
+                   NULL AS "privilege_type",
+                   NULL AS "is_grantable"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_column_udt_usage AS
+            SELECT NULL AS "udt_catalog",
+                   NULL AS "udt_schema",
+                   NULL AS "udt_name",
+                   NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name",
+                   NULL AS "column_name"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_constraint_column_usage AS
+            SELECT NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name",
+                   NULL AS "column_name",
+                   NULL AS "constraint_catalog",
+                   NULL AS "constraint_schema",
+                   NULL AS "constraint_name"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_domain_constraints AS
+            SELECT NULL AS "constraint_catalog",
+                   NULL AS "constraint_schema",
+                   NULL AS "constraint_name",
+                   NULL AS "domain_catalog",
+                   NULL AS "domain_schema",
+                   NULL AS "domain_name",
+                   NULL AS "is_deferrable",
+                   NULL AS "initially_deferred"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_domains AS
+            SELECT NULL AS "domain_catalog",
+                   NULL AS "domain_schema",
+                   NULL AS "domain_name",
+                   NULL AS "data_type",
+                   NULL AS "character_maximum_length",
+                   NULL AS "character_octet_length",
+                   NULL AS "character_set_catalog",
+                   NULL AS "character_set_schema",
+                   NULL AS "character_set_name",
+                   NULL AS "collation_catalog",
+                   NULL AS "collation_schema",
+                   NULL AS "collation_name",
+                   NULL AS "numeric_precision",
+                   NULL AS "numeric_precision_radix",
+                   NULL AS "numeric_scale",
+                   NULL AS "datetime_precision",
+                   NULL AS "interval_type",
+                   NULL AS "interval_precision",
+                   NULL AS "domain_default",
+                   NULL AS "udt_catalog",
+                   NULL AS "udt_schema",
+                   NULL AS "udt_name",
+                   NULL AS "scope_catalog",
+                   NULL AS "scope_schema",
+                   NULL AS "scope_name",
+                   NULL AS "maximum_cardinality",
+                   NULL AS "dtd_identifier"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_element_types AS
+            SELECT NULL AS "object_catalog",
+                   NULL AS "object_schema",
+                   NULL AS "object_name",
+                   NULL AS "object_type",
+                   NULL AS "collection_type_identifier",
+                   NULL AS "data_type",
+                   NULL AS "character_maximum_length",
+                   NULL AS "character_octet_length",
+                   NULL AS "character_set_catalog",
+                   NULL AS "character_set_schema",
+                   NULL AS "character_set_name",
+                   NULL AS "collation_catalog",
+                   NULL AS "collation_schema",
+                   NULL AS "collation_name",
+                   NULL AS "numeric_precision",
+                   NULL AS "numeric_precision_radix",
+                   NULL AS "numeric_scale",
+                   NULL AS "datetime_precision",
+                   NULL AS "interval_type",
+                   NULL AS "interval_precision",
+                   NULL AS "domain_default",
+                   NULL AS "udt_catalog",
+                   NULL AS "udt_schema",
+                   NULL AS "udt_name",
+                   NULL AS "scope_catalog",
+                   NULL AS "scope_schema",
+                   NULL AS "scope_name",
+                   NULL AS "maximum_cardinality",
+                   NULL AS "dtd_identifier"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_parameters AS
+            SELECT NULL AS "specific_catalog",
+                   NULL AS "specific_schema",
+                   NULL AS "specific_name",
+                   NULL AS "ordinal_position",
+                   NULL AS "parameter_mode",
+                   NULL AS "is_result",
+                   NULL AS "as_locator",
+                   NULL AS "parameter_name",
+                   NULL AS "data_type",
+                   NULL AS "character_maximum_length",
+                   NULL AS "character_octet_length",
+                   NULL AS "character_set_catalog",
+                   NULL AS "character_set_schema",
+                   NULL AS "character_set_name",
+                   NULL AS "collation_catalog",
+                   NULL AS "collation_schema",
+                   NULL AS "collation_name",
+                   NULL AS "numeric_precision",
+                   NULL AS "numeric_precision_radix",
+                   NULL AS "numeric_scale",
+                   NULL AS "datetime_precision",
+                   NULL AS "interval_type",
+                   NULL AS "interval_precision",
+                   NULL AS "udt_catalog",
+                   NULL AS "udt_schema",
+                   NULL AS "udt_name",
+                   NULL AS "scope_catalog",
+                   NULL AS "scope_schema",
+                   NULL AS "scope_name",
+                   NULL AS "maximum_cardinality",
+                   NULL AS "dtd_identifier",
+                   NULL AS "parameter_default"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_role_table_grants AS
+            SELECT NULL AS "grantor",
+                   NULL AS "grantee",
+                   NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name",
+                   NULL AS "privilege_type",
+                   NULL AS "is_grantable",
+                   NULL AS "with_hierarchy"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_table_privileges AS
+            SELECT NULL AS "grantor",
+                   NULL AS "grantee",
+                   NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name",
+                   NULL AS "privilege_type",
+                   NULL AS "is_grantable",
+                   NULL AS "with_hierarchy"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_view_column_usage AS
+            SELECT NULL AS "view_catalog",
+                   NULL AS "view_schema",
+                   NULL AS "view_name",
+                   NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name",
+                   NULL AS "column_name"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_view_table_usage AS
+            SELECT NULL AS "view_catalog",
+                   NULL AS "view_schema",
+                   NULL AS "view_name",
+                   NULL AS "table_catalog",
+                   NULL AS "table_schema",
+                   NULL AS "table_name"
+            WHERE 0;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_authid AS
+            SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb,
+                   rolcanlogin, rolreplication, rolbypassrls, rolconnlimit,
+                   rolpassword, rolvaliduntil
+            FROM pg_roles WHERE rolname <> 'public';
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_shadow AS
+            SELECT usename, usesysid, usecreatedb, usesuper, userepl, usebypassrls,
+                   passwd, valuntil, useconfig
+            FROM pg_user;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_enabled_roles AS
+            SELECT rolname AS role_name FROM pg_roles WHERE rolname <> 'public';
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_information_schema_catalog_name AS
+            SELECT datname AS catalog_name FROM pg_database;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_character_sets AS
+            SELECT NULL AS character_set_catalog,
+                   NULL AS character_set_schema,
+                   'UTF8' AS character_set_name,
+                   'UCS' AS character_repertoire,
+                   'UTF8' AS form_of_use,
+                   (SELECT datname FROM pg_database) AS default_collate_catalog,
+                   'pg_catalog' AS default_collate_schema,
+                   'en_US.UTF-8' AS default_collate_name;
+            "#,
+            r#"
+            CREATE VIEW IF NOT EXISTS information_schema_sequences AS
+            SELECT (SELECT datname FROM pg_database) AS sequence_catalog,
+                   schemaname   AS sequence_schema,
+                   sequencename AS sequence_name,
+                   data_type    AS data_type,
+                   64 AS numeric_precision, 2 AS numeric_precision_radix, 0 AS numeric_scale,
+                   start_value, min_value AS minimum_value, max_value AS maximum_value,
+                   increment_by AS increment,
+                   CASE WHEN cycle = 't' THEN 'YES' ELSE 'NO' END AS cycle_option
+            FROM pg_sequences;
+            "#,
+            r#"DROP VIEW IF EXISTS pg_class;"#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_class AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(name, 1, 1)) * 1000000) +
+                        (unicode(substr(name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(name || '  ', 3, 1)) * 100) +
+                        (length(name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as oid,
+                name as relname,
+                CASE
+                    WHEN substr(name, 1, 3) = 'pg_' THEN 11
+                    WHEN substr(name, 1, 19) = 'information_schema_' THEN 11
+                    ELSE 2200
+                END as relnamespace,
+                CASE
+                    WHEN type = 'table' THEN 'r'
+                    WHEN type = 'view' THEN 'v'
+                    WHEN type = 'index' THEN 'i'
+                END as relkind,
+                10 as relowner,
+                CASE WHEN type = 'index' THEN 403 ELSE 0 END as relam,
+                0 as relfilenode,
+                0 as reltablespace,
+                0 as relpages,
+                -1 as reltuples,
+                0 as relallvisible,
+                0 as reltoastrelid,
+                CASE WHEN type = 'table' THEN 't' ELSE 'f' END as relhasindex,
+                'f' as relisshared,
+                'p' as relpersistence,
+                'h' as relkind_full,
+                't' as relispopulated,
+                'v' as relreplident,
+                't' as relispartition,
+                0 as relrewrite,
+                0 as relfrozenxid,
+                0 as relminmxid,
+                NULL as relacl,
+                NULL as reloptions,
+                NULL as relpartbound
+            FROM sqlite_master
+            WHERE type IN ('table', 'view', 'index')
+              AND name NOT LIKE 'sqlite_%'
+              AND name NOT LIKE '__pgsqlite_%';
+            "#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '33', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_aggregate;"#,
+            r#"DROP VIEW IF EXISTS pg_amop;"#,
+            r#"DROP VIEW IF EXISTS pg_amproc;"#,
+            r#"DROP VIEW IF EXISTS pg_auth_members;"#,
+            r#"DROP VIEW IF EXISTS pg_available_extensions;"#,
+            r#"DROP VIEW IF EXISTS pg_cast;"#,
+            r#"DROP VIEW IF EXISTS pg_db_role_setting;"#,
+            r#"DROP VIEW IF EXISTS pg_default_acl;"#,
+            r#"DROP VIEW IF EXISTS pg_event_trigger;"#,
+            r#"DROP VIEW IF EXISTS pg_foreign_server;"#,
+            r#"DROP VIEW IF EXISTS pg_foreign_table;"#,
+            r#"DROP VIEW IF EXISTS pg_group;"#,
+            r#"DROP VIEW IF EXISTS pg_init_privs;"#,
+            r#"DROP VIEW IF EXISTS pg_largeobject;"#,
+            r#"DROP VIEW IF EXISTS pg_largeobject_metadata;"#,
+            r#"DROP VIEW IF EXISTS pg_locks;"#,
+            r#"DROP VIEW IF EXISTS pg_opclass;"#,
+            r#"DROP VIEW IF EXISTS pg_opfamily;"#,
+            r#"DROP VIEW IF EXISTS pg_policies;"#,
+            r#"DROP VIEW IF EXISTS pg_prepared_statements;"#,
+            r#"DROP VIEW IF EXISTS pg_prepared_xacts;"#,
+            r#"DROP VIEW IF EXISTS pg_publication_rel;"#,
+            r#"DROP VIEW IF EXISTS pg_publication_tables;"#,
+            r#"DROP VIEW IF EXISTS pg_range;"#,
+            r#"DROP VIEW IF EXISTS pg_replication_origin;"#,
+            r#"DROP VIEW IF EXISTS pg_rewrite;"#,
+            r#"DROP VIEW IF EXISTS pg_seclabel;"#,
+            r#"DROP VIEW IF EXISTS pg_shseclabel;"#,
+            r#"DROP VIEW IF EXISTS pg_stat_user_functions;"#,
+            r#"DROP VIEW IF EXISTS pg_subscription;"#,
+            r#"DROP VIEW IF EXISTS pg_subscription_rel;"#,
+            r#"DROP VIEW IF EXISTS pg_transform;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_config;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_dict;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_parser;"#,
+            r#"DROP VIEW IF EXISTS pg_ts_template;"#,
+            r#"DROP VIEW IF EXISTS pg_user_mapping;"#,
+            r#"DROP VIEW IF EXISTS information_schema_applicable_roles;"#,
+            r#"DROP VIEW IF EXISTS information_schema_collations;"#,
+            r#"DROP VIEW IF EXISTS information_schema_column_privileges;"#,
+            r#"DROP VIEW IF EXISTS information_schema_column_udt_usage;"#,
+            r#"DROP VIEW IF EXISTS information_schema_constraint_column_usage;"#,
+            r#"DROP VIEW IF EXISTS information_schema_domain_constraints;"#,
+            r#"DROP VIEW IF EXISTS information_schema_domains;"#,
+            r#"DROP VIEW IF EXISTS information_schema_element_types;"#,
+            r#"DROP VIEW IF EXISTS information_schema_parameters;"#,
+            r#"DROP VIEW IF EXISTS information_schema_role_table_grants;"#,
+            r#"DROP VIEW IF EXISTS information_schema_table_privileges;"#,
+            r#"DROP VIEW IF EXISTS information_schema_view_column_usage;"#,
+            r#"DROP VIEW IF EXISTS information_schema_view_table_usage;"#,
+            r#"DROP VIEW IF EXISTS pg_authid;"#,
+            r#"DROP VIEW IF EXISTS pg_shadow;"#,
+            r#"DROP VIEW IF EXISTS information_schema_enabled_roles;"#,
+            r#"DROP VIEW IF EXISTS information_schema_information_schema_catalog_name;"#,
+            r#"DROP VIEW IF EXISTS information_schema_character_sets;"#,
+            r#"DROP VIEW IF EXISTS information_schema_sequences;"#,
+            r#"DROP VIEW IF EXISTS pg_class;"#,
+            r#"
+            CREATE VIEW IF NOT EXISTS pg_class AS
+            SELECT
+                CAST(
+                    (
+                        (unicode(substr(name, 1, 1)) * 1000000) +
+                        (unicode(substr(name || ' ', 2, 1)) * 10000) +
+                        (unicode(substr(name || '  ', 3, 1)) * 100) +
+                        (length(name) * 7)
+                    ) % 1000000 + 16384
+                AS TEXT) as oid,
+                name as relname,
+                2200 as relnamespace,
+                CASE
+                    WHEN type = 'table' THEN 'r'
+                    WHEN type = 'view' THEN 'v'
+                    WHEN type = 'index' THEN 'i'
+                END as relkind,
+                10 as relowner,
+                CASE WHEN type = 'index' THEN 403 ELSE 0 END as relam,
+                0 as relfilenode,
+                0 as reltablespace,
+                0 as relpages,
+                -1 as reltuples,
+                0 as relallvisible,
+                0 as reltoastrelid,
+                CASE WHEN type = 'table' THEN 't' ELSE 'f' END as relhasindex,
+                'f' as relisshared,
+                'p' as relpersistence,
+                'h' as relkind_full,
+                't' as relispopulated,
+                'v' as relreplident,
+                't' as relispartition,
+                0 as relrewrite,
+                0 as relfrozenxid,
+                0 as relminmxid,
+                NULL as relacl,
+                NULL as reloptions,
+                NULL as relpartbound
+            FROM sqlite_master
+            WHERE type IN ('table', 'view', 'index')
+              AND name NOT LIKE 'sqlite_%'
+              AND name NOT LIKE '__pgsqlite_%';
+            "#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '32', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![32],
+    });
+    registry.insert(34, Migration {
+        version: 34,
+        name: "information_schema_constraints_v34",
+        description: "Rebuild pg_constraint with the pg_class-view OID formula (v7) so information_schema constraint views JOIN correctly; upgrade table_constraints to 11 columns and schemata to 3 rows.",
+        up: MigrationAction::Combined {
+            pre_sql: Some(r#"
+DROP VIEW IF EXISTS information_schema_table_constraints;
+DROP VIEW IF EXISTS information_schema_key_column_usage;
+DROP VIEW IF EXISTS information_schema_referential_constraints;
+DROP VIEW IF EXISTS information_schema_schemata;
+
+CREATE VIEW information_schema_table_constraints AS
+SELECT
+    'main' as constraint_catalog,
+    'public' as constraint_schema,
+    con.conname as constraint_name,
+    'main' as table_catalog,
+    'public' as table_schema,
+    c.relname as table_name,
+    CASE con.contype
+        WHEN 'p' THEN 'PRIMARY KEY'
+        WHEN 'u' THEN 'UNIQUE'
+        WHEN 'f' THEN 'FOREIGN KEY'
+        WHEN 'c' THEN 'CHECK'
+        ELSE 'UNKNOWN'
+    END as constraint_type,
+    CASE WHEN con.condeferrable THEN 'YES' ELSE 'NO' END as is_deferrable,
+    CASE WHEN con.condeferred THEN 'YES' ELSE 'NO' END as initially_deferred,
+    CASE WHEN con.convalidated THEN 'YES' ELSE 'NO' END as enforced,
+    'YES' as nulls_distinct
+FROM pg_constraint con
+JOIN pg_class c ON con.conrelid = c.oid;
+
+CREATE VIEW information_schema_key_column_usage AS
+SELECT
+    'main' as constraint_catalog,
+    'public' as constraint_schema,
+    con.conname as constraint_name,
+    'main' as table_catalog,
+    'public' as table_schema,
+    c.relname as table_name,
+    a.attname as column_name,
+    a.attnum as ordinal_position,
+    NULL as position_in_unique_constraint
+FROM pg_constraint con
+JOIN pg_class c ON con.conrelid = c.oid
+JOIN pg_attribute a ON c.oid = a.attrelid
+WHERE con.contype IN ('p', 'u', 'f')
+  AND a.attnum > 0
+  AND (',' || con.conkey || ',') LIKE ('%,' || a.attnum || ',%');
+
+CREATE VIEW information_schema_referential_constraints AS
+SELECT
+    'main' as constraint_catalog,
+    'public' as constraint_schema,
+    con.conname as constraint_name,
+    'main' as unique_constraint_catalog,
+    'public' as unique_constraint_schema,
+    ref_c.relname || '_pkey' as unique_constraint_name,
+    'NONE' as match_option,
+    CASE con.confupdtype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+        ELSE 'NO ACTION'
+    END as update_rule,
+    CASE con.confdeltype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+        ELSE 'NO ACTION'
+    END as delete_rule
+FROM pg_constraint con
+JOIN pg_class c ON con.conrelid = c.oid
+LEFT JOIN pg_class ref_c ON con.confrelid = ref_c.oid
+WHERE con.contype = 'f';
+
+CREATE VIEW information_schema_schemata AS
+SELECT 'main' as catalog_name, 'pg_catalog' as schema_name, 'postgres' as schema_owner,
+       NULL as default_character_set_catalog, NULL as default_character_set_schema,
+       NULL as default_character_set_name, NULL as sql_path
+UNION ALL
+SELECT 'main', 'public', 'postgres', NULL, NULL, NULL, NULL
+UNION ALL
+SELECT 'main', 'information_schema', 'postgres', NULL, NULL, NULL, NULL;
+"#),
+            function: rebuild_pg_constraint_oids_v34,
+            post_sql: Some(r#"
+UPDATE __pgsqlite_metadata
+SET value = '34', updated_at = strftime('%s', 'now')
+WHERE key = 'schema_version';
+"#),
+        },
+        down: Some(MigrationAction::Sql(r#"
+DROP VIEW IF EXISTS information_schema_table_constraints;
+DROP VIEW IF EXISTS information_schema_key_column_usage;
+DROP VIEW IF EXISTS information_schema_referential_constraints;
+DROP VIEW IF EXISTS information_schema_schemata;
+
+CREATE VIEW IF NOT EXISTS information_schema_key_column_usage AS
+SELECT 'main' as constraint_catalog, 'public' as constraint_schema, con.conname as constraint_name,
+       'main' as table_catalog, 'public' as table_schema, c.relname as table_name,
+       a.attname as column_name, a.attnum as ordinal_position, NULL as position_in_unique_constraint
+FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid
+JOIN pg_attribute a ON c.oid = a.attrelid
+WHERE con.contype IN ('p','u','f') AND a.attnum > 0
+  AND (',' || con.conkey || ',') LIKE ('%,' || a.attnum || ',%');
+
+CREATE VIEW IF NOT EXISTS information_schema_table_constraints AS
+SELECT 'main' as constraint_catalog, 'public' as constraint_schema, con.conname as constraint_name,
+       'main' as table_catalog, 'public' as table_schema, c.relname as table_name,
+       CASE con.contype WHEN 'p' THEN 'PRIMARY KEY' WHEN 'u' THEN 'UNIQUE'
+            WHEN 'f' THEN 'FOREIGN KEY' WHEN 'c' THEN 'CHECK' ELSE 'UNKNOWN' END as constraint_type,
+       CASE WHEN con.condeferrable THEN 'YES' ELSE 'NO' END as is_deferrable,
+       CASE WHEN con.condeferred THEN 'YES' ELSE 'NO' END as initially_deferred,
+       CASE WHEN con.convalidated THEN 'YES' ELSE 'NO' END as enforced
+FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid;
+
+CREATE VIEW IF NOT EXISTS information_schema_referential_constraints AS
+SELECT 'main' as constraint_catalog, 'public' as constraint_schema, con.conname as constraint_name,
+       'main' as unique_constraint_catalog, 'public' as unique_constraint_schema,
+       ref_c.relname || '_pkey' as unique_constraint_name, 'NONE' as match_option,
+       CASE con.confupdtype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
+            WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT'
+            ELSE 'NO ACTION' END as update_rule,
+       CASE con.confdeltype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT'
+            WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT'
+            ELSE 'NO ACTION' END as delete_rule
+FROM pg_constraint con JOIN pg_class c ON con.conrelid = c.oid
+LEFT JOIN pg_class ref_c ON con.confrelid = ref_c.oid
+WHERE con.contype = 'f';
+
+CREATE VIEW IF NOT EXISTS information_schema_schemata AS
+SELECT 'main' as catalog_name, 'public' as schema_name, 'postgres' as schema_owner,
+       NULL as default_character_set_catalog, NULL as default_character_set_schema,
+       NULL as default_character_set_name, NULL as sql_path;
+
+UPDATE __pgsqlite_metadata
+SET value = '33', updated_at = strftime('%s', 'now')
+WHERE key = 'schema_version';
+"#)),
+        dependencies: vec![33],
+    });
+    registry.insert(35, Migration {
+        version: 35,
+        name: "information_schema_constraints_v35",
+        description: "Re-run pg_constraint rebuild after fixing the column-level constraint regexes (PK/UNIQUE/NOT NULL/DEFAULT/inline-FK were matching the leading CREATE token instead of the real column, leaving conkey empty -> information_schema.key_column_usage returned zero rows).",
+        up: MigrationAction::Combined {
+            pre_sql: None,
+            function: rebuild_pg_constraint_oids_v34,
+            post_sql: Some(r#"
+UPDATE __pgsqlite_metadata
+SET value = '35', updated_at = strftime('%s', 'now')
+WHERE key = 'schema_version';
+"#),
+        },
+        down: Some(MigrationAction::Sql(r#"
+UPDATE __pgsqlite_metadata
+SET value = '34', updated_at = strftime('%s', 'now')
+WHERE key = 'schema_version';
+"#)),
+        dependencies: vec![34],
+    });
+    registry.insert(36, Migration {
+        version: 36,
+        name: "information_schema_constraints_v36",
+        description: "Re-run pg_constraint rebuild after fixing TABLE_REGEX to be DOTALL: (.+) in the column-region regex did not match newlines, so get_column_number() returned None for every multi-line CREATE TABLE (all business tables except config) and information_schema.key_column_usage stayed empty.",
+        up: MigrationAction::Combined {
+            pre_sql: None,
+            function: rebuild_pg_constraint_oids_v34,
+            post_sql: Some(r#"
+UPDATE __pgsqlite_metadata
+SET value = '36', updated_at = strftime('%s', 'now')
+WHERE key = 'schema_version';
+"#),
+        },
+        down: Some(MigrationAction::Sql(r#"
+UPDATE __pgsqlite_metadata
+SET value = '35', updated_at = strftime('%s', 'now')
+WHERE key = 'schema_version';
+"#)),
+        dependencies: vec![35],
+    });
+}
+
+
+/// PATCH v24: rebuild pg_constraint rows with the pg_class-view OID formula.
+fn rebuild_pg_constraint_oids_v34(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    use crate::catalog::constraint_populator::{generate_table_oid, populate_table_constraints};
+
+    conn.execute("DELETE FROM pg_constraint", [])?;
+    let mut stmt = conn.prepare(
+        "SELECT name, sql FROM sqlite_master \
+         WHERE type = 'table' \
+           AND name NOT LIKE 'sqlite_%' \
+           AND name NOT LIKE '__pgsqlite_%' \
+           AND name NOT LIKE 'pg_%' \
+           AND name NOT LIKE 'information_schema_%'",
+    )?;
+    let tables = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (table_name, create_sql) in tables {
+        let table_oid = generate_table_oid(&table_name);
+        populate_table_constraints(conn, &table_name, &create_sql, &table_oid)?;
+    }
+    Ok(())
+}
+
+/// PATCH v37: add typnotnull / typtypmod columns to pg_type view.
+/// pgjdbc 42.7.2 getColumns references t.typnotnull (inside the attnotnull
+/// expression) and t.typtypmod; the v10 pg_type view lacked them, causing
+/// "no such column" -> Columns tab empty in DBeaver. Recreate the view adding
+/// both columns (defaults: typnotnull=0, typtypmod=-1).
+fn register_v37_pg_type_typnotnull(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(37, Migration {
+        version: 37,
+        name: "pg_type_typnotnull_typtypmod",
+        description: "Add typnotnull and typtypmod columns to pg_type view for pgjdbc getColumns compatibility",
+        up: MigrationAction::SqlBatch(&[
+            r#"
+            DROP VIEW IF EXISTS pg_type;
+CREATE VIEW pg_type AS
+SELECT oid, typname, typtype, typelem, typarray, typbasetype, typnamespace, typcategory,
+       0 AS typnotnull, -1 AS typtypmod
+FROM (
+                -- Basic types with their array types and categories
+                SELECT 16 as oid, 'bool' as typname, 'b' as typtype, 0 as typelem, 1000 as typarray, 0 as typbasetype, 11 as typnamespace, 'B' as typcategory
+                UNION ALL SELECT 17, 'bytea', 'b', 0, 1001, 0, 11, 'U'
+                UNION ALL SELECT 20, 'int8', 'b', 0, 1016, 0, 11, 'N'
+                UNION ALL SELECT 21, 'int2', 'b', 0, 1005, 0, 11, 'N'
+                UNION ALL SELECT 23, 'int4', 'b', 0, 1007, 0, 11, 'N'
+                UNION ALL SELECT 25, 'text', 'b', 0, 1009, 0, 11, 'S'
+                UNION ALL SELECT 114, 'json', 'b', 0, 199, 0, 11, 'U'
+                UNION ALL SELECT 700, 'float4', 'b', 0, 1021, 0, 11, 'N'
+                UNION ALL SELECT 701, 'float8', 'b', 0, 1022, 0, 11, 'N'
+                UNION ALL SELECT 1042, 'char', 'b', 0, 1014, 0, 11, 'S'
+                UNION ALL SELECT 1043, 'varchar', 'b', 0, 1015, 0, 11, 'S'
+                UNION ALL SELECT 1082, 'date', 'b', 0, 1182, 0, 11, 'D'
+                UNION ALL SELECT 1083, 'time', 'b', 0, 1183, 0, 11, 'D'
+                UNION ALL SELECT 1114, 'timestamp', 'b', 0, 1115, 0, 11, 'D'
+                UNION ALL SELECT 1184, 'timestamptz', 'b', 0, 1185, 0, 11, 'D'
+                UNION ALL SELECT 1186, 'interval', 'b', 0, 1187, 0, 11, 'T'
+                UNION ALL SELECT 1266, 'timetz', 'b', 0, 1270, 0, 11, 'D'
+                UNION ALL SELECT 1560, 'bit', 'b', 0, 1561, 0, 11, 'V'
+                UNION ALL SELECT 1562, 'varbit', 'b', 0, 1563, 0, 11, 'V'
+                UNION ALL SELECT 1700, 'numeric', 'b', 0, 1231, 0, 11, 'N'
+                UNION ALL SELECT 2950, 'uuid', 'b', 0, 2951, 0, 11, 'U'
+                UNION ALL SELECT 3614, 'tsvector', 'b', 0, 3643, 0, 11, 'U'
+                UNION ALL SELECT 3615, 'tsquery', 'b', 0, 3645, 0, 11, 'U'
+                UNION ALL SELECT 3734, 'regconfig', 'b', 0, 3735, 0, 11, 'U'
+                UNION ALL SELECT 3802, 'jsonb', 'b', 0, 3807, 0, 11, 'U'
+                -- Array types (all have category 'A')
+                UNION ALL SELECT 1000, '_bool', 'b', 16, 0, 0, 11, 'A'
+                UNION ALL SELECT 1001, '_bytea', 'b', 17, 0, 0, 11, 'A'
+                UNION ALL SELECT 1005, '_int2', 'b', 21, 0, 0, 11, 'A'
+                UNION ALL SELECT 1007, '_int4', 'b', 23, 0, 0, 11, 'A'
+                UNION ALL SELECT 1009, '_text', 'b', 25, 0, 0, 11, 'A'
+                UNION ALL SELECT 1014, '_char', 'b', 1042, 0, 0, 11, 'A'
+                UNION ALL SELECT 1015, '_varchar', 'b', 1043, 0, 0, 11, 'A'
+                UNION ALL SELECT 1016, '_int8', 'b', 20, 0, 0, 11, 'A'
+                UNION ALL SELECT 1021, '_float4', 'b', 700, 0, 0, 11, 'A'
+                UNION ALL SELECT 1022, '_float8', 'b', 701, 0, 0, 11, 'A'
+                UNION ALL SELECT 1115, '_timestamp', 'b', 1114, 0, 0, 11, 'A'
+                UNION ALL SELECT 1182, '_date', 'b', 1082, 0, 0, 11, 'A'
+                UNION ALL SELECT 1183, '_time', 'b', 1083, 0, 0, 11, 'A'
+                UNION ALL SELECT 1185, '_timestamptz', 'b', 1184, 0, 0, 11, 'A'
+                UNION ALL SELECT 1187, '_interval', 'b', 1186, 0, 0, 11, 'A'
+                UNION ALL SELECT 1231, '_numeric', 'b', 1700, 0, 0, 11, 'A'
+                UNION ALL SELECT 1270, '_timetz', 'b', 1266, 0, 0, 11, 'A'
+                UNION ALL SELECT 1561, '_bit', 'b', 1560, 0, 0, 11, 'A'
+                UNION ALL SELECT 1563, '_varbit', 'b', 1562, 0, 0, 11, 'A'
+                UNION ALL SELECT 2951, '_uuid', 'b', 2950, 0, 0, 11, 'A'
+                UNION ALL SELECT 3643, '_tsvector', 'b', 3614, 0, 0, 11, 'A'
+                UNION ALL SELECT 3645, '_tsquery', 'b', 3615, 0, 0, 11, 'A'
+                UNION ALL SELECT 3735, '_regconfig', 'b', 3734, 0, 0, 11, 'A'
+                UNION ALL SELECT 3807, '_jsonb', 'b', 3802, 0, 0, 11, 'A'
+                UNION ALL SELECT 199, '_json', 'b', 114, 0, 0, 11, 'A'
+                -- ENUM types from __pgsqlite_enum_types (category 'E')
+                UNION ALL
+                SELECT 
+                    e.type_oid as oid,
+                    e.type_name as typname,
+                    'e' as typtype,
+                    0 as typelem,
+                    0 as typarray,  -- ENUMs don't have array types in our schema
+                    0 as typbasetype,
+                    e.namespace_oid as typnamespace,
+                    'E' as typcategory
+                FROM __pgsqlite_enum_types e
+);
+            "#,
+        ]),
+        down: Some(MigrationAction::Sql(r#"
+            DROP VIEW IF EXISTS pg_type;
+            "#)),
+        dependencies: vec![36],
     });
 }

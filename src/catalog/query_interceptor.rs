@@ -22,31 +22,25 @@ type ProcessExpressionFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Box<dy
 pub struct CatalogInterceptor;
 
 impl CatalogInterceptor {
-    /// Check if a query is targeting pg_catalog and handle it
-    pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<Result<DbResponse, PgSqliteError>> {
-        println!("INTERCEPT_QUERY: {}", query);
-        // Quick check to avoid parsing if not a catalog query
+    /// v29j: THE single predicate that decides whether a query belongs to
+    /// the catalog engine.  `intercept_query` uses it, and so must every
+    /// fast path in the extended-protocol executor -- otherwise Describe and
+    /// Execute get answered by two different engines and the wire desyncs.
+    pub fn is_catalog_query(query: &str) -> bool {
         let lower_query = query.to_lowercase();
-        println!("INTERCEPT: lower_query = {}", lower_query);
-        
-        // Check for cache status query
+
+        // pgsqlite's own cache-status pseudo table is served by the interceptor.
         if lower_query.contains("select * from pgsqlite_cache_status") {
-            let (columns, rows) = crate::cache::format_cache_status_as_table();
-            let rows_affected = rows.len();
-            let response = DbResponse {
-                columns,
-                rows,
-                rows_affected,
-            };
-            return Some(Ok(response));
+            return true;
         }
-        
-        // Special case: pg_catalog.version() should be handled by SQLite function, not catalog interceptor
-        if lower_query.trim() == "select pg_catalog.version()" || 
-           lower_query.trim() == "select version()" {
-            return None;
+
+        // version() is deliberately left to the SQLite function layer.
+        if lower_query.trim() == "select pg_catalog.version()"
+            || lower_query.trim() == "select version()"
+        {
+            return false;
         }
-        
+
         // Check for catalog tables
         let has_catalog_tables = lower_query.contains("pg_catalog") || lower_query.contains("pg_type") ||
            lower_query.contains("pg_namespace") || lower_query.contains("pg_range") ||
@@ -73,12 +67,46 @@ impl CatalogInterceptor {
            lower_query.contains("pg_get_userbyid") || lower_query.contains("pg_get_indexdef") ||
            lower_query.contains("pg_size_pretty");
 
-        println!("INTERCEPT: has_catalog_tables = {}, has_system_functions = {}", has_catalog_tables, has_system_functions);
+        has_catalog_tables || has_system_functions
+    }
 
-        if !has_catalog_tables && !has_system_functions {
+    /// Check if a query is targeting pg_catalog and handle it
+    pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<Result<DbResponse, PgSqliteError>> {
+        println!("INTERCEPT_QUERY: {}", query);
+        // Quick check to avoid parsing if not a catalog query
+        let lower_query = query.to_lowercase();
+        println!("INTERCEPT: lower_query = {}", lower_query);
+        
+        // Check for cache status query
+        if lower_query.contains("select * from pgsqlite_cache_status") {
+            let (columns, rows) = crate::cache::format_cache_status_as_table();
+            let rows_affected = rows.len();
+            let response = DbResponse {
+                columns,
+                rows,
+                rows_affected,
+            };
+            return Some(Ok(response));
+        }
+        
+        // Special case: pg_catalog.version() should be handled by SQLite function, not catalog interceptor
+        if lower_query.trim() == "select pg_catalog.version()" || 
+           lower_query.trim() == "select version()" {
+            return None;
+        }
+        
+        // v29j: delegate to the shared predicate (see is_catalog_query).
+        if !Self::is_catalog_query(query) {
             println!("INTERCEPT: Returning None (no catalog tables or system functions)");
             return None;
         }
+
+        // === v38: pgjdbc DatabaseMetaData 固定模板拦截（详见 v38_jdbc_metadata 注释）===
+        if let Some(r) = Self::v38_jdbc_metadata(query, &db).await {
+            println!("INTERCEPT: v38 jdbc-metadata handled");
+            return Some(r);
+        }
+
         
         debug!("Intercepting catalog query: {}", query);
         println!("INTERCEPT: After debug, about to check LIMIT 0");
@@ -184,9 +212,22 @@ impl CatalogInterceptor {
                             }
                         }
                         
+                        // === PATCH v3: strip table qualifiers from the SELECT projection ===
+                        // GUI clients emit `SELECT a.attname, a.atttypid ... FROM pg_attribute a`.
+                        // Most catalog handlers only match Expr::Identifier and silently drop
+                        // Expr::CompoundIdentifier, yielding a response with 0 columns but N rows,
+                        // which corrupts the wire protocol (RowDescription/DataRow column mismatch).
+                        // Normalize once here so every handler sees plain column names.
+                        Self::normalize_projection_qualifiers(query_stmt);
+
                         // Normal catalog table handling
                         println!("INTERCEPT: About to call handle_catalog_query");
-                        if let Some(response) = Self::handle_catalog_query(query_stmt, db.clone(), session.clone()).await {
+                        let catalog_result = Self::handle_catalog_query(query_stmt, db.clone(), session.clone()).await;
+                        if let Some(mut response) = catalog_result {
+                            // PATCH v4: never hand back fewer columns than the client asked for.
+                            if let SetExpr::Select(sel) = query_stmt.body.as_ref() {
+                                Self::align_response_to_projection(&sel.projection, &mut response);
+                            }
                             println!("INTERCEPT: handle_catalog_query returned Some(response), columns: {}, rows: {}", response.columns.len(), response.rows.len());
                             return Some(Ok(response));
                         }
@@ -208,8 +249,484 @@ impl CatalogInterceptor {
         None
     }
 
+
+    // ===================== v38: pgjdbc DatabaseMetaData 固定模板拦截 =====================
+    // 背景：pgjdbc 42.7.x 的 getPrimaryKeys / getIndexInfo / getSchemas 使用 PostgreSQL
+    // 独有语法，SQLite 无论怎样翻译都跑不通：
+    //   * (information_schema._pg_expandarray(i.indkey)).n  —— 集合返回函数 + 复合类型取字段
+    //   * (result.KEYS).x                                   —— 复合类型取字段
+    //   * TRIM(BOTH '"' FROM ...)                            —— SQLite 无 BOTH ... FROM 形式
+    //   * i.indoption[n - 1]                                 —— 数组下标
+    //   * (current_schemas(true))[1]                         —— 数组下标
+    // 更要命的是即便语法全修好也查不到东西：本库 pg_index.indkey 恒为 NULL、
+    // indisprimary 恒为 0（populate_catalog_tables 从不填这两列），结果集必然为空。
+    //
+    // 这三条 SQL 是 JDBC 驱动里硬编码的固定模板，形状稳定。按指纹识别后直接用
+    // SQLite 原生 PRAGMA（table_info / index_list / index_info）生成 JDBC 期望的
+    // 结果集，是唯一能真正跑通的路径。
+    //
+    // 列数必须与最外层 projection 严格一致，否则扩展协议下 Describe 与 Execute
+    // 给出的字段数不同，客户端会读到错位帧并报 "unexpected message from server"
+    // （v29e/v29g 同族问题）。三条模板的列数：PK=6、IndexInfo=13、Schemas=2。
+    async fn v38_jdbc_metadata(
+        query: &str,
+        db: &Arc<DbHandler>,
+    ) -> Option<Result<DbResponse, PgSqliteError>> {
+        let lower = query.to_lowercase();
+
+        // ---- v39: getImportedKeys / getExportedKeys / getCrossReference ----
+        // 指纹：模板里同时出现 PKTABLE_CAT 与 FKTABLE_CAT 两个别名，形状极稳。
+        // 原 SQL 有两处 SQLite 死语法：`generate_series(1,32) AS pos (n)`（表别名后
+        // 的列别名列表）与 `con.confkey[pos.n]`（数组下标）；且 pg_constraint 里
+        // 压根没有外键行。改走 PRAGMA foreign_key_list。
+        if lower.contains("pktable_cat") && lower.contains("fktable_cat") {
+            let child = Self::v39_extract_eq_str(query, "fkc.relname");
+            let parent = Self::v39_extract_eq_str(query, "pkc.relname");
+            info!(
+                "v39: intercept pgjdbc foreign keys child={child:?} parent={parent:?}"
+            );
+            return Some(
+                Self::v39_get_foreign_keys(db, child.as_deref(), parent.as_deref()).await,
+            );
+        }
+
+        // ---- getSchemas：靠 current_schemas 数组下标识别 ----
+        if lower.contains("current_schemas") && lower.contains("table_schem") {
+            info!("v38: intercept pgjdbc getSchemas");
+            return Some(Self::v38_get_schemas(db).await);
+        }
+
+        if !lower.contains("_pg_expandarray") {
+            return None;
+        }
+        let table = match Self::v38_extract_relname(query) {
+            Some(t) => t,
+            None => return None,
+        };
+
+        // getIndexInfo 模板带 pg_am/amname 与 ASC_OR_DESC；getPrimaryKeys 带 indisprimary
+        if lower.contains("am.amname") || lower.contains("asc_or_desc") {
+            info!("v38: intercept pgjdbc getIndexInfo for '{}'", table);
+            let unique_only = lower.contains("and i.indisunique");
+            return Some(Self::v38_get_index_info(db, &table, unique_only).await);
+        }
+        if lower.contains("indisprimary") {
+            info!("v38: intercept pgjdbc getPrimaryKeys for '{}'", table);
+            return Some(Self::v38_get_primary_keys(db, &table).await);
+        }
+        None
+    }
+
+    /// 从 `ct.relname = 'xxx'` / `ct.relname LIKE 'xxx'` 中取出表名。
+    /// JDBC 会把通配符转义成 `\_`，这里还原成字面下划线。
+    fn v38_extract_relname(query: &str) -> Option<String> {
+        let lower = query.to_lowercase();
+        let key = "ct.relname";
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(key) {
+            let after = from + pos + key.len();
+            let rest = &query[after..];
+            let b = rest.as_bytes();
+            let mut i = 0usize;
+            while i < b.len() && (b[i] == b' ' || b[i] == b'=') {
+                i += 1;
+            }
+            if rest.len() > i && rest[i..].to_lowercase().starts_with("like") {
+                i += 4;
+            }
+            while i < b.len() && b[i] == b' ' {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'\'' {
+                let s = i + 1;
+                if let Some(e) = rest[s..].find('\'') {
+                    let raw = &rest[s..s + e];
+                    return Some(raw.replace("\\_", "_").replace("\\%", "%"));
+                }
+            }
+            from = after;
+        }
+        None
+    }
+
+    fn v38_sqlq(s: &str) -> String {
+        s.replace('\'', "''")
+    }
+
+    fn v38_cell(row: &[Option<Vec<u8>>], idx: usize) -> Option<Vec<u8>> {
+        row.get(idx).cloned().flatten()
+    }
+
+    fn v38_text(row: &[Option<Vec<u8>>], idx: usize) -> String {
+        match Self::v38_cell(row, idx) {
+            Some(v) => String::from_utf8_lossy(&v).to_string(),
+            None => String::new(),
+        }
+    }
+
+    async fn v38_get_primary_keys(
+        db: &Arc<DbHandler>,
+        table: &str,
+    ) -> Result<DbResponse, PgSqliteError> {
+        let sql = format!(
+            "SELECT name, pk FROM pragma_table_info('{}') WHERE pk > 0 ORDER BY pk",
+            Self::v38_sqlq(table)
+        );
+        let res = db.query(&sql).await.map_err(PgSqliteError::Sqlite)?;
+        let pk_name = format!("{table}_pkey");
+        let mut rows = Vec::new();
+        for r in &res.rows {
+            let col = Self::v38_cell(r, 0).unwrap_or_default();
+            let seq = Self::v38_cell(r, 1).unwrap_or_else(|| b"1".to_vec());
+            rows.push(vec![
+                None,                                       // TABLE_CAT
+                Some(b"public".to_vec()),                   // TABLE_SCHEM
+                Some(table.as_bytes().to_vec()),            // TABLE_NAME
+                Some(col),                                  // COLUMN_NAME
+                Some(seq),                                  // KEY_SEQ
+                Some(pk_name.as_bytes().to_vec()),          // PK_NAME
+            ]);
+        }
+        let n = rows.len();
+        Ok(DbResponse {
+            columns: vec![
+                "TABLE_CAT".to_string(),
+                "TABLE_SCHEM".to_string(),
+                "TABLE_NAME".to_string(),
+                "COLUMN_NAME".to_string(),
+                "KEY_SEQ".to_string(),
+                "PK_NAME".to_string(),
+            ],
+            rows,
+            rows_affected: n,
+        })
+    }
+
+    async fn v38_get_index_info(
+        db: &Arc<DbHandler>,
+        table: &str,
+        unique_only: bool,
+    ) -> Result<DbResponse, PgSqliteError> {
+        let list_sql = format!(
+            "SELECT name, \"unique\" FROM pragma_index_list('{}')",
+            Self::v38_sqlq(table)
+        );
+        let list = db.query(&list_sql).await.map_err(PgSqliteError::Sqlite)?;
+        let mut rows = Vec::new();
+        for r in &list.rows {
+            let iname = Self::v38_text(r, 0);
+            if iname.is_empty() {
+                continue;
+            }
+            let uniq = Self::v38_text(r, 1) == "1";
+            if unique_only && !uniq {
+                continue;
+            }
+            let info_sql = format!(
+                "SELECT seqno, name FROM pragma_index_info('{}') ORDER BY seqno",
+                Self::v38_sqlq(&iname)
+            );
+            let info = match db.query(&info_sql).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            for ir in &info.rows {
+                let seqno: i64 = Self::v38_text(ir, 0).parse().unwrap_or(0);
+                let cname = Self::v38_cell(ir, 1).unwrap_or_default();
+                rows.push(vec![
+                    None,                                             // TABLE_CAT
+                    Some(b"public".to_vec()),                         // TABLE_SCHEM
+                    Some(table.as_bytes().to_vec()),                  // TABLE_NAME
+                    Some(if uniq { b"f".to_vec() } else { b"t".to_vec() }), // NON_UNIQUE
+                    None,                                             // INDEX_QUALIFIER
+                    Some(iname.as_bytes().to_vec()),                  // INDEX_NAME
+                    Some(b"3".to_vec()),                              // TYPE: 3 = btree
+                    Some((seqno + 1).to_string().into_bytes()),       // ORDINAL_POSITION
+                    Some(cname),                                      // COLUMN_NAME
+                    Some(b"A".to_vec()),                              // ASC_OR_DESC
+                    Some(b"0".to_vec()),                              // CARDINALITY
+                    Some(b"0".to_vec()),                              // PAGES
+                    None,                                             // FILTER_CONDITION
+                ]);
+            }
+        }
+        let n = rows.len();
+        Ok(DbResponse {
+            columns: vec![
+                "TABLE_CAT".to_string(),
+                "TABLE_SCHEM".to_string(),
+                "TABLE_NAME".to_string(),
+                "NON_UNIQUE".to_string(),
+                "INDEX_QUALIFIER".to_string(),
+                "INDEX_NAME".to_string(),
+                "TYPE".to_string(),
+                "ORDINAL_POSITION".to_string(),
+                "COLUMN_NAME".to_string(),
+                "ASC_OR_DESC".to_string(),
+                "CARDINALITY".to_string(),
+                "PAGES".to_string(),
+                "FILTER_CONDITION".to_string(),
+            ],
+            rows,
+            rows_affected: n,
+        })
+    }
+
+    async fn v38_get_schemas(db: &Arc<DbHandler>) -> Result<DbResponse, PgSqliteError> {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(res) = db
+            .query("SELECT nspname FROM pg_namespace WHERE nspname <> 'pg_toast' ORDER BY nspname")
+            .await
+        {
+            for r in &res.rows {
+                let v = Self::v38_text(r, 0);
+                if !v.is_empty() {
+                    names.push(v);
+                }
+            }
+        }
+        if names.is_empty() {
+            names = vec![
+                "information_schema".to_string(),
+                "pg_catalog".to_string(),
+                "public".to_string(),
+            ];
+        }
+        let rows: Vec<Vec<Option<Vec<u8>>>> = names
+            .iter()
+            .map(|n| vec![Some(n.as_bytes().to_vec()), None])
+            .collect();
+        let n = rows.len();
+        Ok(DbResponse {
+            columns: vec!["TABLE_SCHEM".to_string(), "TABLE_CATALOG".to_string()],
+            rows,
+            rows_affected: n,
+        })
+    }
+
+    /// 从 `<alias> = 'xxx'` / `<alias> LIKE 'xxx'` 里取字面量。
+    /// JDBC 会把通配符转义成 `\_`，这里还原成字面下划线。
+    fn v39_extract_eq_str(query: &str, key: &str) -> Option<String> {
+        let lower = query.to_lowercase();
+        let key_l = key.to_lowercase();
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(key_l.as_str()) {
+            let after = from + pos + key_l.len();
+            let rest = &query[after..];
+            let b = rest.as_bytes();
+            let mut i = 0usize;
+            while i < b.len() && (b[i] == b' ' || b[i] == b'=') {
+                i += 1;
+            }
+            if rest.len() > i && rest[i..].to_lowercase().starts_with("like") {
+                i += 4;
+            }
+            while i < b.len() && b[i] == b' ' {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'\'' {
+                let s = i + 1;
+                if let Some(e) = rest[s..].find('\'') {
+                    let raw = &rest[s..s + e];
+                    return Some(raw.replace("\\_", "_").replace("\\%", "%"));
+                }
+            }
+            from = after;
+        }
+        None
+    }
+
+    /// SQLite 的 ON UPDATE / ON DELETE 动作 -> JDBC DatabaseMetaData 常量。
+    fn v39_fk_rule(action: &str) -> &'static str {
+        match action.trim().to_uppercase().as_str() {
+            "CASCADE" => "0",     // importedKeyCascade
+            "RESTRICT" => "1",    // importedKeyRestrict
+            "SET NULL" => "2",    // importedKeySetNull
+            "SET DEFAULT" => "4", // importedKeySetDefault
+            _ => "3",             // importedKeyNoAction
+        }
+    }
+
+    /// 用 PRAGMA foreign_key_list 生成 JDBC 的 14 列外键结果集。
+    ///
+    /// - child_filter = Some(t)  -> getImportedKeys(t)：t 引用了谁
+    /// - parent_filter = Some(t) -> getExportedKeys(t)：谁引用了 t（需全库扫描）
+    /// - 两者都有                -> getCrossReference
+    ///
+    /// 列数必须是 14，与模板最外层 projection 一致，否则扩展协议下 Describe 与
+    /// Execute 字段数不同，客户端读到错位帧报 "unexpected message from server"。
+    async fn v39_get_foreign_keys(
+        db: &Arc<DbHandler>,
+        child_filter: Option<&str>,
+        parent_filter: Option<&str>,
+    ) -> Result<DbResponse, PgSqliteError> {
+        // 1) 需要扫描哪些子表
+        let mut children: Vec<String> = Vec::new();
+        if let Some(c) = child_filter {
+            children.push(c.to_string());
+        } else if let Ok(res) = db
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 2) <> '__' \
+                 ORDER BY name",
+            )
+            .await
+        {
+            for r in &res.rows {
+                let n = Self::v38_text(r, 0);
+                if !n.is_empty() {
+                    children.push(n);
+                }
+            }
+        }
+
+        // 2) 逐表读外键。元组含义：
+        //    (parent, parent_col, child, child_col, key_seq, on_update, on_delete, fk_name)
+        let mut recs: Vec<(String, String, String, String, i64, String, String, String)> =
+            Vec::new();
+        for child in &children {
+            let sql = format!(
+                "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete \
+                 FROM pragma_foreign_key_list('{}') ORDER BY id, seq",
+                Self::v38_sqlq(child)
+            );
+            let res = match db.query(&sql).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            // 同一约束（同 id）的多列必须共用一个 FK_NAME，否则复合外键会被
+            // 客户端当成多个独立约束。取 seq=0 那列作为命名基准。
+            let mut first_col: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for r in &res.rows {
+                if Self::v38_text(r, 1) == "0" {
+                    first_col.insert(Self::v38_text(r, 0), Self::v38_text(r, 3));
+                }
+            }
+            for r in &res.rows {
+                let id = Self::v38_text(r, 0);
+                let seq: i64 = Self::v38_text(r, 1).parse().unwrap_or(0);
+                let parent = Self::v38_text(r, 2);
+                let child_col = Self::v38_text(r, 3);
+                let mut parent_col = Self::v38_text(r, 4);
+                let upd = Self::v38_text(r, 5);
+                let del = Self::v38_text(r, 6);
+                if parent.is_empty() || child_col.is_empty() {
+                    continue;
+                }
+                if let Some(p) = parent_filter {
+                    if !p.eq_ignore_ascii_case(&parent) {
+                        continue;
+                    }
+                }
+                // `REFERENCES parent` 省略列名时 `to` 为 NULL，回退到父表主键第 seq 列
+                if parent_col.is_empty() {
+                    let pk_sql = format!(
+                        "SELECT name FROM pragma_table_info('{}') WHERE pk > 0 ORDER BY pk",
+                        Self::v38_sqlq(&parent)
+                    );
+                    if let Ok(pk) = db.query(&pk_sql).await {
+                        if let Some(row) = pk.rows.get(seq as usize) {
+                            parent_col = Self::v38_text(row, 0);
+                        }
+                    }
+                    if parent_col.is_empty() {
+                        parent_col = "rowid".to_string();
+                    }
+                }
+                let base = first_col
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| child_col.clone());
+                let fk_name = format!("{child}_{base}_fkey");
+                recs.push((
+                    parent,
+                    parent_col,
+                    child.clone(),
+                    child_col,
+                    seq,
+                    upd,
+                    del,
+                    fk_name,
+                ));
+            }
+        }
+
+        // 3) 排序对齐 PG 模板：imported 按 (pk 表, 约束名, 列序)，exported 按 (fk 表, ...)
+        let exported = child_filter.is_none() && parent_filter.is_some();
+        if exported {
+            recs.sort_by(|a, b| (&a.2, &a.7, a.4).cmp(&(&b.2, &b.7, b.4)));
+        } else {
+            recs.sort_by(|a, b| (&a.0, &a.7, a.4).cmp(&(&b.0, &b.7, b.4)));
+        }
+
+        let mut rows: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        for (parent, parent_col, child, child_col, seq, upd, del, fk_name) in recs {
+            let pk_name = format!("{parent}_pkey");
+            rows.push(vec![
+                None,                                              // PKTABLE_CAT
+                Some(b"public".to_vec()),                          // PKTABLE_SCHEM
+                Some(parent.into_bytes()),                         // PKTABLE_NAME
+                Some(parent_col.into_bytes()),                     // PKCOLUMN_NAME
+                None,                                              // FKTABLE_CAT
+                Some(b"public".to_vec()),                          // FKTABLE_SCHEM
+                Some(child.into_bytes()),                          // FKTABLE_NAME
+                Some(child_col.into_bytes()),                      // FKCOLUMN_NAME
+                Some((seq + 1).to_string().into_bytes()),          // KEY_SEQ
+                Some(Self::v39_fk_rule(&upd).as_bytes().to_vec()), // UPDATE_RULE
+                Some(Self::v39_fk_rule(&del).as_bytes().to_vec()), // DELETE_RULE
+                Some(fk_name.into_bytes()),                        // FK_NAME
+                Some(pk_name.into_bytes()),                        // PK_NAME
+                Some(b"7".to_vec()),                               // importedKeyNotDeferrable
+            ]);
+        }
+        let n = rows.len();
+        Ok(DbResponse {
+            columns: vec![
+                "PKTABLE_CAT".to_string(),
+                "PKTABLE_SCHEM".to_string(),
+                "PKTABLE_NAME".to_string(),
+                "PKCOLUMN_NAME".to_string(),
+                "FKTABLE_CAT".to_string(),
+                "FKTABLE_SCHEM".to_string(),
+                "FKTABLE_NAME".to_string(),
+                "FKCOLUMN_NAME".to_string(),
+                "KEY_SEQ".to_string(),
+                "UPDATE_RULE".to_string(),
+                "DELETE_RULE".to_string(),
+                "FK_NAME".to_string(),
+                "PK_NAME".to_string(),
+                "DEFERRABILITY".to_string(),
+            ],
+            rows,
+            rows_affected: n,
+        })
+    }
+
     async fn handle_catalog_query(query: &sqlparser::ast::Query, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<DbResponse> {
         debug!("handle_catalog_query called");
+
+        // ============ PATCH v17: aggregation / grouping / ordering ============
+        // 单表 catalog handler 手工拼装固定结果集，完全没有聚合、分组、排序的
+        // 概念。实测（v16）：
+        //   SELECT count(*) FROM pg_class                  -> 28 行 NULL
+        //   SELECT count(*) FROM pg_attribute              -> 187 行 NULL
+        //   SELECT count(*) FROM pg_type                   -> 36 行 2 列
+        //   SELECT relkind, count(*) ... GROUP BY relkind  -> 28 行 NULL
+        //   SELECT relname FROM pg_class ORDER BY relname  -> 未排序全量
+        // 服务端不报错，客户端却拿到语义完全错误的数据 —— 与 v11「JOIN 被单表
+        // handler 劫持」同族，只是发生在单表路径上。SQLite 侧已有完整 catalog
+        // 视图（migrations v28-v32），交给真正的 SQL 引擎执行才是对的。
+        if let SetExpr::Select(inner_select) = &*query.body {
+            if Self::query_needs_sql_engine(query, inner_select) {
+                debug!(
+                    "PATCH v17: catalog query uses aggregation/grouping/ordering, \
+                     delegating to SQLite views"
+                );
+                return None;
+            }
+        }
+
         println!("HANDLE_CATALOG_QUERY: called with query");
         // Check if this is a SELECT from pg_catalog tables
         if let SetExpr::Select(select) = &*query.body {
@@ -459,17 +976,36 @@ impl CatalogInterceptor {
                             }
                         }
 
-                        // For other catalog table JOINs, still return None to let SQLite handle
-                        if table_name.contains("pg_") && (table_name.contains("pg_constraint") ||
-                            table_name.contains("pg_index") || table_name.contains("pg_depend") ||
-                            table_name.contains("pg_proc") || table_name.contains("pg_description") ||
-                            table_name.contains("pg_roles") || table_name.contains("pg_user") ||
-                            table_name.contains("pg_stats") || table_name.contains("pg_tablespace")) {
-                            debug!("Passing other catalog JOIN query to SQLite views");
+                        // === PATCH v11: widen the fall-through for catalog JOIN queries ===
+                        // Previously only a 9-table whitelist was handed to SQLite. Every other
+                        // catalog JOIN -- notably dbx/DBeaver's table listing
+                        //   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                        //   LEFT JOIN pg_inherits i ... LEFT JOIN pg_class pc ...
+                        // -- fell past this point into the "For simple queries" loop below, where
+                        // check_table_factor() matched the FIRST table (pg_class) and returned a
+                        // SINGLE-TABLE handler response. Those handlers ignore JOIN, WHERE, ORDER BY
+                        // and LIMIT entirely, so the client got a result set that has nothing to do
+                        // with the query it sent (empty in practice) -- an empty table tree in the
+                        // GUI, with no server-side error to explain it.
+                        //
+                        // The SQLite side now carries a complete set of catalog views (migrations
+                        // v28-v30), and a real JOIN over those views returns the correct rows, so
+                        // anything we do not explicitly special-case above must be executed by
+                        // SQLite verbatim. pg_type keeps its dedicated handler right below.
+                        if !table_name.contains("pg_type")
+                            && (table_name.contains("pg_") || table_name.contains("information_schema"))
+                        {
+                            debug!("PATCH v11: passing catalog JOIN query on '{}' to SQLite views", table_name);
                             return None;
                         }
                     }
                     
+                    // === PATCH v14: UDF-backed system functions must be evaluated by SQLite ===
+                    if Self::select_uses_udf_backed_system_function(select) {
+                        debug!("PATCH v14: catalog JOIN uses UDF-backed system functions, delegating to SQLite");
+                        return None;
+                    }
+
                     // Keep special handling for pg_type JOINs since they need custom logic
                     if let TableFactor::Table { name, .. } = &select.from[0].relation {
                         let table_name = name.to_string().to_lowercase();
@@ -482,6 +1018,15 @@ impl CatalogInterceptor {
                 }
             }
             
+            // === PATCH v14: UDF-backed system functions must be evaluated by SQLite ===
+            // The single-table handlers below hand-build their result sets and silently drop
+            // any projected expression they do not recognise, turning format_type(...) into
+            // NULL. SQLite has the UDFs and the catalog views, so let it run the query.
+            if Self::select_uses_udf_backed_system_function(select) {
+                debug!("PATCH v14: catalog query uses UDF-backed system functions, delegating to SQLite");
+                return None;
+            }
+
             // For simple queries, check each table
             for table_ref in &select.from {
                 // Check main table
@@ -701,10 +1246,10 @@ impl CatalogInterceptor {
                 };
             }
 
-            // Handle information_schema.schemata queries
-            if table_name.contains("information_schema.schemata") {
-                return Some(Ok(Self::handle_information_schema_schemata_query(select, &db).await));
-            }
+            // === PATCH v24: information_schema.schemata -> SQLite view ===
+            // v34 rebuilt schemata as a 3-row real view; delegate all queries so
+            // plain / aggregate / grouped / ordered forms agree (was: handler 3 rows
+            // vs SQLite 1 row).
 
             // Handle information_schema.tables queries
             if table_name.contains("information_schema.tables") {
@@ -720,32 +1265,20 @@ impl CatalogInterceptor {
                 }
             }
 
-            // Handle information_schema.key_column_usage queries
-            if table_name.contains("information_schema.key_column_usage") {
-                if let Some(ref session_state) = session {
-                    return Some(Self::handle_information_schema_key_column_usage_query(select, &db, &session_state.id).await);
-                } else {
-                    return None;
-                }
-            }
+            // === PATCH v24: information_schema.key_column_usage -> SQLite view ===
+            // v34 rebuilt pg_constraint with the pg_class-view OID formula, so the
+            // v14 view JOINs correctly. Delegate all queries (was: handler 33 rows
+            // vs SQLite 0 rows for aggregate/ordered forms).
 
-            // Handle information_schema.table_constraints queries
-            if table_name.contains("information_schema.table_constraints") {
-                if let Some(ref session_state) = session {
-                    return Some(Self::handle_information_schema_table_constraints_query(select, &db, &session_state.id).await);
-                } else {
-                    return None;
-                }
-            }
+            // === PATCH v24: information_schema.table_constraints -> SQLite view ===
+            // v34 rebuilt pg_constraint with the pg_class-view OID formula; view is
+            // upgraded to 11 columns. Delegate all queries (was: handler 33 rows vs
+            // SQLite 0 rows for aggregate/ordered forms).
 
-            // Handle information_schema.referential_constraints queries
-            if table_name.contains("information_schema.referential_constraints") {
-                if let Some(ref session_state) = session {
-                    return Some(Self::handle_information_schema_referential_constraints_query_with_session(select, &db, &session_state.id).await);
-                } else {
-                    return None;
-                }
-            }
+            // === PATCH v24: information_schema.referential_constraints -> SQLite view ===
+            // v34 rebuilt pg_constraint with the pg_class-view OID formula. Delegate
+            // all queries (was: handler vs SQLite disagreement once v23 delegated
+            // aggregate/ordered forms).
 
             // Handle information_schema.routines queries
             if table_name.contains("information_schema.routines") {
@@ -772,6 +1305,136 @@ impl CatalogInterceptor {
         }
         println!("INTERCEPT: Reached end of intercept_query, returning None");
         None
+    }
+
+    /// PATCH v3: rewrite qualified column refs in the SELECT projection
+    /// (`a.attname`, `pg_attribute.attname`) into plain identifiers (`attname`).
+    ///
+    /// Only the projection is touched — WHERE clauses keep their qualifiers because
+    /// `WhereEvaluator` and the per-handler filter extractors already resolve
+    /// `Expr::CompoundIdentifier` correctly.
+    fn normalize_projection_qualifiers(query: &mut sqlparser::ast::Query) {
+        fn strip(expr: &mut Expr) {
+            match expr {
+                Expr::CompoundIdentifier(parts) => {
+                    if let Some(last) = parts.last().cloned() {
+                        *expr = Expr::Identifier(last);
+                    }
+                }
+                Expr::Cast { expr: inner, .. } => strip(inner),
+                Expr::Nested(inner) => strip(inner),
+                _ => {}
+            }
+        }
+        fn walk(body: &mut SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in select.projection.iter_mut() {
+                        match item {
+                            SelectItem::UnnamedExpr(expr) => strip(expr),
+                            SelectItem::ExprWithAlias { expr, .. } => strip(expr),
+                            _ => {}
+                        }
+                    }
+                }
+                SetExpr::Query(q) => walk(&mut q.body),
+                SetExpr::SetOperation { left, right, .. } => {
+                    walk(left);
+                    walk(right);
+                }
+                _ => {}
+            }
+        }
+        walk(&mut query.body);
+    }
+
+    /// PATCH v4: the output name a client expects for one projection item.
+    fn projection_output_name(item: &SelectItem) -> Option<String> {
+        match item {
+            SelectItem::UnnamedExpr(expr) => Self::extract_projection_source_column(expr),
+            SelectItem::ExprWithAlias { alias, .. } => Some(Self::alias_output_name(alias)),
+            _ => None,
+        }
+    }
+
+    /// PATCH v4: guarantee a catalog response exposes exactly as many columns as the
+    /// client requested.
+    ///
+    /// Catalog handlers silently drop projection columns they do not model (e.g.
+    /// `d.description` from a `pg_namespace LEFT JOIN pg_description` query). The client
+    /// then receives fewer columns than it is going to read, which breaks strict drivers
+    /// (pgx: "error parsing response from server"; JDBC: "no field structure").
+    /// Pad the gaps with NULLs under the requested names.
+    fn align_response_to_projection(projection: &[SelectItem], response: &mut DbResponse) {
+        if projection.is_empty() {
+            return;
+        }
+        // Wildcards: the client cannot know the arity in advance, leave it alone.
+        if projection.iter().any(|i| {
+            matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _))
+        }) {
+            return;
+        }
+
+        let mut expected: Vec<String> = Vec::with_capacity(projection.len());
+        for item in projection {
+            match Self::projection_output_name(item) {
+                Some(name) => expected.push(name),
+                // An expression we cannot name confidently — do not second-guess the handler.
+                None => return,
+            }
+        }
+
+        let have = response.columns.len();
+        if expected.len() <= have {
+            return;
+        }
+        // Rows must currently be well formed, otherwise bail out.
+        if response.rows.iter().any(|r| r.len() != have) {
+            return;
+        }
+
+        // Order-preserving merge: walk the requested names, consuming handler columns in order.
+        let mut names: Vec<String> = Vec::with_capacity(expected.len());
+        let mut mapping: Vec<Option<usize>> = Vec::with_capacity(expected.len());
+        let mut cursor = 0usize;
+        for want in &expected {
+            if cursor < have && response.columns[cursor].eq_ignore_ascii_case(want) {
+                names.push(response.columns[cursor].clone());
+                mapping.push(Some(cursor));
+                cursor += 1;
+            } else {
+                names.push(want.clone());
+                mapping.push(None);
+            }
+        }
+        // A handler column we could not place means the merge is unreliable.
+        if cursor != have {
+            return;
+        }
+
+        let new_rows: Vec<Vec<Option<Vec<u8>>>> = response
+            .rows
+            .iter()
+            .map(|row| {
+                mapping
+                    .iter()
+                    .map(|m| match m {
+                        Some(i) => row[*i].clone(),
+                        None => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        info!(
+            "CATALOG ARITY: padded catalog response {} -> {} columns {:?}",
+            have,
+            names.len(),
+            names
+        );
+        response.columns = names;
+        response.rows = new_rows;
     }
 
     async fn handle_pg_type_query(select: &Select, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> DbResponse {
@@ -1511,6 +2174,192 @@ impl CatalogInterceptor {
                 }
         }
         false
+    }
+
+    /// PATCH v14: true when the SELECT calls a system function that is backed by a real
+    /// SQLite UDF. The AST-rewrite path can only fold literal arguments; given a column
+    /// reference it produces nothing, and the query then falls into a single-table handler
+    /// whose hand-built result set has no such column, so the client receives NULL.
+    /// Delegating to SQLite evaluates the function per row against the catalog views.
+    /// PATCH v17: 判断查询是否用到单表 catalog handler 无法表达的 SQL 特性。
+    ///
+    /// handler 只会「按预置行返回」——它不认识聚合、分组和排序，遇到这些构造
+    /// 必然给出错误结果（且不报错，最难排查）。一旦命中就把查询交回 SQLite，
+    /// 由真正的 SQL 引擎在 catalog 视图上执行。
+    ///
+    /// 刻意不拦 DISTINCT：当前行为已正确，不动它。
+    /// True when every table referenced by `select` can be resolved by SQLite
+    /// after schema-prefix translation.
+    ///
+    /// Unqualified names (`pg_class`) and `pg_catalog.`-qualified names are fine;
+    /// `SchemaPrefixTranslator` drops the latter. `information_schema.<x>` is
+    /// fine too when `x` is backed by a real SQLite view (migration v14: the six
+    /// objects in ISCHEMA_SQLITE_RESOLVABLE; migration v33: the seventeen there)
+    /// because the translator rewrites it to `information_schema_<x>`. Anything
+    /// else — e.g. information_schema.routines, which exists only as a handler —
+    /// must stay on the handler path.
+    fn from_is_sqlite_resolvable(select: &sqlparser::ast::Select) -> bool {
+        use sqlparser::ast::{ObjectNamePart, TableFactor};
+
+        // === PATCH v23: information_schema objects backed by real SQLite views ===
+        // The six v14 objects (tables/columns/schemata/key_column_usage/
+        // table_constraints/referential_constraints) plus the seventeen v33
+        // objects all have CREATE VIEW statements in the migration registry,
+        // and SchemaPrefixTranslator rewrites information_schema.<x> to
+        // information_schema_<x>. Keep in sync with V33_ISCHEMA_VIEWS in
+        // schema_prefix_translator.rs. Objects NOT listed here (routines,
+        // views, check_constraints, triggers, ...) exist only as Rust handlers
+        // and must stay on the handler path — delegating them would raise
+        // `no such table` and abort the whole GUI metadata transaction.
+        const ISCHEMA_SQLITE_RESOLVABLE: &[&str] = &[
+            // v14
+            "tables",
+            "columns",
+            "schemata",
+            "key_column_usage",
+            "table_constraints",
+            "referential_constraints",
+            // v33
+            "applicable_roles",
+            "character_sets",
+            "collations",
+            "column_privileges",
+            "column_udt_usage",
+            "constraint_column_usage",
+            "domain_constraints",
+            "domains",
+            "element_types",
+            "enabled_roles",
+            "information_schema_catalog_name",
+            "parameters",
+            "role_table_grants",
+            "sequences",
+            "table_privileges",
+            "view_column_usage",
+            "view_table_usage",
+        ];
+
+        fn factor_ok(factor: &TableFactor) -> bool {
+            match factor {
+                TableFactor::Table { name, .. } => {
+                    let parts = &name.0;
+                    if parts.len() <= 1 {
+                        return true;
+                    }
+                    match &parts[parts.len() - 2] {
+                        ObjectNamePart::Identifier(ident) => {
+                            if ident.value.eq_ignore_ascii_case("pg_catalog") {
+                                true
+                            } else if ident.value.eq_ignore_ascii_case("information_schema") {
+                                // === PATCH v23: only objects backed by a real
+                                // SQLite view are safe to delegate. The v14 six and
+                                // the v33 seventeen are rewritten by
+                                // SchemaPrefixTranslator to information_schema_<x>.
+                                if let Some(ObjectNamePart::Identifier(last)) = parts.last() {
+                                    ISCHEMA_SQLITE_RESOLVABLE
+                                        .iter()
+                                        .any(|o| last.value.eq_ignore_ascii_case(o))
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                }
+                // Sub-queries / table functions are executed by the SQL engine
+                // anyway; nothing for the handler to hijack.
+                _ => true,
+            }
+        }
+
+        for twj in &select.from {
+            if !factor_ok(&twj.relation) {
+                return false;
+            }
+            for join in &twj.joins {
+                if !factor_ok(&join.relation) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn query_needs_sql_engine(
+        query: &sqlparser::ast::Query,
+        select: &sqlparser::ast::Select,
+    ) -> bool {
+        use sqlparser::ast::GroupByExpr;
+
+        // === PATCH v18: schema-qualified names SQLite cannot resolve ===
+        // SQLite has no schema namespace. `information_schema.tables` simply does
+        // not exist there (the real view is `information_schema_tables`), so
+        // delegating such a query would raise `no such table`, abort the
+        // transaction and take the whole GUI metadata tree down with it — strictly
+        // worse than the handler's (wrong but harmless) result set. Only pg_catalog
+        // qualifiers are safe because SchemaPrefixTranslator strips them.
+        if !Self::from_is_sqlite_resolvable(select) {
+            return false;
+        }
+
+        // GROUP BY / HAVING —— handler 完全没有分组概念
+        let has_group_by = match &select.group_by {
+            GroupByExpr::Expressions(exprs, modifiers) => {
+                !exprs.is_empty() || !modifiers.is_empty()
+            }
+            GroupByExpr::All(_) => true,
+        };
+        if has_group_by || select.having.is_some() {
+            return true;
+        }
+
+        // ORDER BY —— handler 原样吐出内部顺序，排序被静默丢弃
+        if query.order_by.is_some() {
+            return true;
+        }
+
+        // 投影里的聚合函数 —— handler 找不到同名列，一律填 NULL
+        const AGGREGATES: [&str; 14] = [
+            "count(",
+            "sum(",
+            "avg(",
+            "min(",
+            "max(",
+            "array_agg(",
+            "string_agg(",
+            "json_agg(",
+            "jsonb_agg(",
+            "bool_and(",
+            "bool_or(",
+            "every(",
+            "bit_and(",
+            "bit_or(",
+        ];
+        let projection = select
+            .projection
+            .iter()
+            .map(|item| item.to_string().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" , ");
+        AGGREGATES.iter().any(|f| projection.contains(f))
+    }
+
+    fn select_uses_udf_backed_system_function(select: &sqlparser::ast::Select) -> bool {
+        const UDF_BACKED: [&str; 8] = [
+            "format_type",
+            "pg_get_expr",
+            "pg_get_indexdef",
+            "pg_get_constraintdef",
+            "to_regtype",
+            "pg_get_userbyid",
+            "pg_table_is_visible",
+            "pg_size_pretty",
+        ];
+        let rendered = select.to_string().to_lowercase();
+        UDF_BACKED.iter().any(|f| rendered.contains(f))
     }
 
     /// Check if an expression contains system function calls
@@ -3961,5 +4810,74 @@ impl CatalogInterceptor {
         }
 
         Ok(filtered)
+    }
+}
+
+#[cfg(test)]
+mod v23_ischema_resolvable_tests {
+    use super::CatalogInterceptor;
+    use sqlparser::ast::SetExpr;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn parse_select(sql: &str) -> sqlparser::ast::Select {
+        use sqlparser::ast::Statement;
+        let mut ast = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parse sql");
+        match ast.remove(0) {
+            Statement::Query(q) => match *q.body {
+                SetExpr::Select(select) => *select,
+                _ => panic!("not a SELECT"),
+            },
+            _ => panic!("not a query"),
+        }
+    }
+
+    #[test]
+    fn v23_tables_count_delegates_to_sqlite() {
+        assert!(CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT count(*) FROM information_schema.tables"
+        )));
+    }
+
+    #[test]
+    fn v23_columns_count_delegates_to_sqlite() {
+        assert!(CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT count(*) FROM information_schema.columns"
+        )));
+    }
+
+    #[test]
+    fn v23_schemata_group_by_delegates_to_sqlite() {
+        assert!(CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT schema_name, count(*) FROM information_schema.schemata GROUP BY schema_name"
+        )));
+    }
+
+    #[test]
+    fn v23_key_column_usage_delegates_to_sqlite() {
+        assert!(CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT count(*) FROM information_schema.key_column_usage"
+        )));
+    }
+
+    #[test]
+    fn v23_handler_only_routines_stays_on_handler() {
+        assert!(!CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT count(*) FROM information_schema.routines"
+        )));
+    }
+
+    #[test]
+    fn v23_pg_catalog_still_delegates() {
+        assert!(CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT count(*) FROM pg_catalog.pg_class"
+        )));
+    }
+
+    #[test]
+    fn v23_bare_table_name_still_delegates() {
+        assert!(CatalogInterceptor::from_is_sqlite_resolvable(&parse_select(
+            "SELECT count(*) FROM pg_class"
+        )));
     }
 }
