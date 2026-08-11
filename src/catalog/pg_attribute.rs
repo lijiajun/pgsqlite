@@ -624,11 +624,18 @@ fn map_sqlite_to_pg_type(sqlite_type: &str) -> (i32, i16, i32) {
 }
 
 fn generate_oid_from_name(name: &str) -> u32 {
-    // Generate a stable OID from name using a simple hash
-    // Start at 16384 to avoid conflicts with system OIDs
-    let mut hash = 0u32;
-    for byte in name.bytes() {
-        hash = hash.wrapping_mul(31).wrapping_add(byte as u32);
-    }
-    16384 + (hash % 1000000)
+    // PATCH v7: must stay byte-for-byte equivalent to the `pg_class` view created
+    // in migration/registry.rs, otherwise clients that read an OID from pg_class
+    // and feed it back into pg_attribute/pg_class get zero rows:
+    //     (unicode(substr(name, 1, 1))        * 1000000)
+    //   + (unicode(substr(name || ' ', 2, 1)) * 10000)
+    //   + (unicode(substr(name || '  ', 3, 1)) * 100)
+    //   + (length(name) * 7)
+    //   % 1000000 + 16384
+    // The view pads the string with spaces, so missing positions read as ' ' (32),
+    // and SQLite's length() counts characters rather than bytes.
+    let chars: Vec<char> = name.chars().collect();
+    let at = |i: usize| chars.get(i).copied().unwrap_or(' ') as u32;
+    let len = chars.len() as u32;
+    ((at(0) * 1_000_000) + (at(1) * 10_000) + (at(2) * 100) + (len * 7)) % 1_000_000 + 16384
 }

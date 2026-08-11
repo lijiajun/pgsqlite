@@ -28,6 +28,10 @@ mod function_parentheses_translator;
 mod catalog_function_translator;
 mod pg_table_is_visible_translator;
 mod session_identifier_translator;
+mod ilike_translator;
+// === PATCH v22: PostgreSQL LIMIT/OFFSET NULL semantics ===
+mod limit_translator;
+mod escape_string_translator;
 
 pub use json_translator::JsonTranslator;
 pub use returning_translator::ReturningTranslator;
@@ -57,3 +61,6 @@ pub use function_parentheses_translator::FunctionParenthesesTranslator;
 pub use catalog_function_translator::CatalogFunctionTranslator;
 pub use pg_table_is_visible_translator::PgTableIsVisibleTranslator;
 pub use session_identifier_translator::SessionIdentifierTranslator;
+pub use ilike_translator::IlikeTranslator;
+pub use limit_translator::LimitTranslator;
+pub use escape_string_translator::EscapeStringTranslator;
