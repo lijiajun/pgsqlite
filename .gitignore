@@ -1,0 +1,38 @@
+/target
+
+# Python
+.venv/
+venv/
+env/
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+*.egg-info/
+
+# Benchmarks
+benchmarks/.venv/
+benchmarks/bench.log
+
+sqlite.db*
+
+# Test files and benchmarks
+test_output.log
+test_db
+test_db.sqlite*
+test_catalog.db*
+test.db
+pgsqlite_test.log
+protocol_benchmark_results.txt
+protocol_profile_results.txt
+simple_protocol_results.txt
+test_*.db*
+
+# Debug and temporary files
+debug_*
+test_datetime_translation
+benchmark.db
+# Worktrees
+.worktrees/

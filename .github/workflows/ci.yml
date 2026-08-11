@@ -1,0 +1,56 @@
+name: Rust
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: 'stable'
+    - name: Setup Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        # Cache key differentiation
+        key: "v1-test"
+        cache-directories: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+    - name: Install PostgreSQL client
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y postgresql-client
+    - name: Build release
+      run: cargo build --release --verbose
+    - name: Clean debug artifacts to save space
+      run: |
+        rm -rf target/debug/ || true
+        df -h
+    - name: Run unit tests (excluding benchmark tests)
+      run: cargo test --release --verbose --lib
+    - name: Install bc (for test timing calculations)
+      run: sudo apt-get install -y bc
+    - name: Run integration tests - TCP with SSL
+      run: |
+        chmod +x tests/runner/run_ssl_tests.sh
+        ./tests/runner/run_ssl_tests.sh --mode tcp-ssl
+    - name: Run integration tests - TCP without SSL
+      run: ./tests/runner/run_ssl_tests.sh --mode tcp-no-ssl
+    - name: Run integration tests - Unix socket
+      run: ./tests/runner/run_ssl_tests.sh --mode unix-socket
+    - name: Run integration tests - File DB with SSL
+      run: ./tests/runner/run_ssl_tests.sh --mode file-ssl
+    - name: Run integration tests - File DB without SSL
+      run: ./tests/runner/run_ssl_tests.sh --mode file-no-ssl
